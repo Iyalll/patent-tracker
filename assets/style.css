@@ -124,7 +124,7 @@ input[type=checkbox] { width: auto; accent-color: var(--accent); }
 .count { font-size: 12px; color: var(--muted); background: var(--line-2); border-radius: 99px; padding: 0 7px; font-weight: 500; }
 
 /* ---------- stats ---------- */
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 28px; }
+.stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 28px; }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
 .stat-v { font-size: 26px; font-weight: 600; letter-spacing: -.02em; line-height: 1.2; }
 .stat-v small { font-size: 14px; color: var(--muted); margin-left: 1px; }
@@ -508,3 +508,37 @@ input[type=range]::-moz-range-thumb { width: 14px; height: 14px; border-radius: 
 .tl-item.is-notice .tl-body { background: #f3f9ff; border: 1px solid #d0e6fb; border-radius: 8px; padding: 6px 10px; margin-top: -4px; }
 @media (max-width: 1000px) { .stats { grid-template-columns: repeat(2, 1fr); } }
 @media (max-width: 640px) { .bell-menu { position: fixed; left: 4vw; right: 4vw; top: 60px; width: auto; } .notice-bar { flex-wrap: wrap; } }
+
+/* ---------- 可点击的统计卡片 ---------- */
+a.stat { display: block; transition: border-color .15s, box-shadow .15s, transform .15s; }
+a.stat:hover { border-color: #c9d6d0; box-shadow: 0 4px 14px rgba(20, 40, 30, .07); transform: translateY(-1px); }
+.stat-k { display: flex; align-items: center; gap: 2px; }
+.stat-k svg { width: 13px; height: 13px; opacity: 0; transition: opacity .15s, transform .15s; }
+a.stat:hover .stat-k svg { opacity: .7; transform: translateX(2px); }
+.stat.good .stat-v { color: #2f9e44; }
+
+/* ---------- 已完成 ---------- */
+.pill.done { display: inline-flex; align-items: center; gap: 3px; font-weight: 600; }
+.pill svg { width: 12px; height: 12px; stroke-width: 2.6; }
+.badge-done { display: inline-flex; align-items: center; gap: 2px; font-size: 11px; font-weight: 600; color: #fff; background: #2f9e44; border-radius: 5px; padding: 0 6px 0 4px; line-height: 18px; vertical-align: 1px; margin-left: 4px; white-space: nowrap; }
+.badge-done svg { width: 12px; height: 12px; stroke-width: 2.8; }
+.done-ic { display: inline-grid; place-items: center; width: 15px; height: 15px; border-radius: 50%; background: #2f9e44; color: #fff; margin-right: 6px; vertical-align: -2px; }
+.done-ic svg { width: 10px; height: 10px; stroke-width: 3.2; }
+.item-row.done { border-left: 3px solid #2f9e44; background: linear-gradient(90deg, #f3fbf5, #fff 40%); }
+.mc-list li.done .mc-t { color: #2b8a3e; }
+.table tr.done td { background: #f8fdf9; }
+.table tr.done td:first-child { box-shadow: inset 3px 0 0 #2f9e44; }
+.done-bar { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 500; color: #2b8a3e; background: #ebfbee; border: 1px solid #c3eccb; border-radius: 9px; padding: 8px 14px; margin-bottom: 14px; }
+.good-text { color: #2f9e44; }
+
+/* ---------- 意见状态 ---------- */
+.badge-wait { display: inline-block; font-size: 11px; font-weight: 600; color: #a35b00; background: #fff3bf; border: 1px solid #ffe066; border-radius: 5px; padding: 0 6px; line-height: 16px; white-space: nowrap; vertical-align: 1px; margin-left: 4px; }
+.badge-ok { display: inline-block; font-size: 11px; font-weight: 500; color: #2b8a3e; background: #ebfbee; border-radius: 5px; padding: 0 6px; line-height: 18px; white-space: nowrap; }
+.cm-row.handled .cm-text { color: #868e96; }
+.cm-row.handled .who { opacity: .75; }
+.seg.mini { display: inline-grid; grid-template-columns: auto auto; padding: 2px; gap: 2px; border-radius: 8px; }
+.seg.mini button { padding: 3px 10px; font-size: 12.5px; border-radius: 6px; }
+.notice-bar.mine { color: #c92a2a; background: #fff5f5; border-color: #ffc9c9; }
+.notice-bar.mine > svg { color: #e03131; }
+@media (max-width: 1000px) { .stats { grid-template-columns: repeat(3, 1fr); } }
+@media (max-width: 640px) { .stats { grid-template-columns: repeat(2, 1fr); } }

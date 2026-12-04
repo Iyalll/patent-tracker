@@ -367,10 +367,19 @@ create policy files_delete on public.files for delete to authenticated
   using (public.perm('edit_all') or (uploaded_by = auth.uid()
     and (public.can_write_patent(patent_id) or public.perm('comment'))));
 
--- notice_marks：每人只能读写自己的
+-- notice_marks：所有人可读（用来显示撰写人是否已读 / 已回复），每人只能写自己的
 drop policy if exists notice_marks_own on public.notice_marks;
-create policy notice_marks_own on public.notice_marks for all to authenticated
+drop policy if exists notice_marks_read on public.notice_marks;
+create policy notice_marks_read on public.notice_marks for select to authenticated using (true);
+drop policy if exists notice_marks_insert on public.notice_marks;
+create policy notice_marks_insert on public.notice_marks for insert to authenticated
+  with check (user_id = auth.uid());
+drop policy if exists notice_marks_update on public.notice_marks;
+create policy notice_marks_update on public.notice_marks for update to authenticated
   using (user_id = auth.uid()) with check (user_id = auth.uid());
+drop policy if exists notice_marks_delete on public.notice_marks;
+create policy notice_marks_delete on public.notice_marks for delete to authenticated
+  using (user_id = auth.uid());
 
 -- 把若干条目标记为「已查看」（用服务器时间，避免各人电脑时钟不准）
 create or replace function public.mark_seen(pids uuid[])

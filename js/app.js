@@ -25,7 +25,10 @@ const PERMS = [
 const PREVIEW_AUTO_MB = 8;
 
 const S = { me: null, roles: [], profiles: [], roster: [], settings: [], patents: [], events: [], files: [], marks: [], loaded: false };
-const UI = { expanded: new Set(), moreComments: false, preview: {}, pvForce: new Set(), loginTab: 'login', regInfo: null, booted: false };
+const UI = { expanded: new Set(), moreComments: false, cmPendingOnly: false, preview: {}, pvForce: new Set(), loginTab: 'login', regInfo: null, booted: false };
+// 视为「已完成」的阶段：config.js 里 STAGES 带 done: true 的项；都没标时默认这两个
+const DONE_STAGES = STAGES.some((s) => s.done) ? STAGES.filter((s) => s.done).map((s) => s.name) : ['已提交受理', '已授权/登记'];
+const isDone = (p) => DONE_STAGES.includes(p.stage);
 const root = document.getElementById('app');
 document.title = cfg.APP_NAME;
 
@@ -64,15 +67,36 @@ const who = (p, fallback = '已删除成员') =>
 // 别人（老师 / 专利中心 / 管理员）对这篇条目的意见
 const isReviewComment = (e, p = patent(e.patent_id)) => p && COMMENT_KINDS.includes(e.kind) && e.author_id && e.author_id !== p.owner_id;
 // 撰写人还没处理的新意见：意见晚于条目最后一次修改
-const newComments = (p) => eventsOf(p.id).filter((e) => isReviewComment(e, p) && ts(e.created_at) > ts(p.updated_at));
+// 某人对某条目「最后处理时间」：手动标记已读 / 自己加的记录 / 自己传的文件；撰写人再加上修改条目的时间
+const markOf = (uid, pid) => S.marks.find((m) => m.user_id === uid && m.patent_id === pid)?.seen_at;
+function handledAt(p, uid) {
+  return maxTs(
+    markOf(uid, p.id),
+    ...eventsOf(p.id).filter((e) => e.author_id === uid).map((e) => e.created_at),
+    ...filesOf(p.id).filter((f) => f.uploaded_by === uid).map((f) => f.created_at),
+    uid === p.owner_id ? p.updated_at : null,
+  );
+}
+// 撰写人还没回复 / 没点「知道了」的意见
+const newComments = (p) => {
+  const base = handledAt(p, p.owner_id);
+  return eventsOf(p.id).filter((e) => isReviewComment(e, p) && ts(e.created_at) > base);
+};
+const commentPending = (e, p) => ts(e.created_at) > handledAt(p, p.owner_id);
+// 撰写人本人看到「新意见」（红）；其他人看到「待回复」（黄）
+function pendingBadge(p) {
+  const n = newComments(p).length;
+  if (!n) return '';
+  return p.owner_id === S.me?.id
+    ? `<span class="badge-new" title="有 ${n} 条新意见，回复或点「知道了」后消失">新意见${n > 1 ? ' ' + n : ''}</span>`
+    : `<span class="badge-wait" title="撰写人还没有回复的意见">待回复${n > 1 ? ' ' + n : ''}</span>`;
+}
+const doneBadge = (p) => (isDone(p) ? `<span class="badge-done">${icon.check}已完成</span>` : '');
 
 // ---- 审核人通知：撰写人在「我上次处理之后」新增的记录和文件 ----
 // 处理 = 手动忽略，或我在这篇条目里留了意见 / 传了文件
 function noticeBase(p) {
-  const mark = S.marks.find((m) => m.patent_id === p.id)?.seen_at;
-  const myEv = eventsOf(p.id).filter((e) => e.author_id === S.me.id).map((e) => e.created_at);
-  const myFiles = filesOf(p.id).filter((f) => f.uploaded_by === S.me.id).map((f) => f.created_at);
-  return maxTs(mark, S.me.created_at, ...myEv, ...myFiles);
+  return Math.max(handledAt(p, S.me.id), ts(S.me.created_at));
 }
 function noticeItems(p) {
   if (!can('comment') || p.owner_id === S.me.id) return [];
@@ -110,10 +134,10 @@ function noticeList(list, compact = false) {
 
 const pill = (stage, cls = '') => {
   const s = stageOf(stage);
-  return `<span class="pill ${cls}" style="--pc:${s.color};--pb:${s.bg}">${esc(s.name)}</span>`;
+  const done = DONE_STAGES.includes(stage);
+  return `<span class="pill ${cls} ${done ? 'done' : ''}" style="--pc:${s.color};--pb:${s.bg}">${done ? icon.check : ''}${esc(s.name)}</span>`;
 };
 const bar = (v, cls = '') => `<span class="bar ${cls} ${v >= 100 ? 'done' : ''}"><i style="width:${Math.max(0, Math.min(100, v))}%"></i></span>`;
-const newBadge = (n) => (n ? `<span class="badge-new" title="有 ${n} 条新意见待处理">新意见${n > 1 ? ' ' + n : ''}</span>` : '');
 
 async function reload() {
   const d = await api.loadAll();
@@ -176,6 +200,14 @@ async function render() {
     }
   }
   const r = parseRoute();
+  // 首页统计卡片跳转：#/all/<筛选>，套用筛选后回到 #/all
+  if (r.name === 'all' && r.id) {
+    Object.assign(F, { q: '', owner: '', stage: '', kind: '', flag: '' });
+    if (r.id === 'fix') F.stage = '返回修改';
+    else if (r.id !== 'reset') F.flag = r.id;
+    location.replace('#/all');
+    return;
+  }
   let view;
   if (r.name === 'member' && profile(r.id)) view = viewMember(profile(r.id));
   else if (r.name === 'patent' && patent(r.id)) view = viewPatent(patent(r.id));
@@ -285,30 +317,44 @@ function viewHome() {
   const toFix = ps.filter((p) => p.stage === '返回修改').length;
   const pending = ps.filter((p) => newComments(p).length).length;
 
+  const done = ps.filter(isDone).length;
   const stats = [
-    ['条目总数', ps.length, ''],
-    ['已交专利中心', submitted, ''],
-    ['返回修改', toFix, toFix ? 'warn' : ''],
-    ['有新意见待处理', pending, pending ? 'warn' : ''],
-  ].map(([k, v, c]) => `<div class="stat ${c}"><div class="stat-v">${v}</div><div class="stat-k">${k}</div></div>`).join('');
+    ['条目总数', ps.length, '', 'reset'],
+    ['已交专利中心', submitted, '', 'submitted'],
+    ['已完成', done, done ? 'good' : '', 'done'],
+    ['返回修改', toFix, toFix ? 'warn' : '', 'fix'],
+    ['意见待回复', pending, pending ? 'warn' : '', 'pending'],
+  ].map(([k, v, c, f]) => `<a class="stat ${c}" href="#/all/${f}" title="查看${k}的条目"><div class="stat-v">${v}</div><div class="stat-k">${k}${icon.chevron}</div></a>`).join('');
 
   // 专利中心 / 老师意见
-  const comments = S.events.filter((e) => isReviewComment(e))
-    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+  const allComments = S.events.filter((e) => isReviewComment(e))
+    .sort((a, b) => ts(b.created_at) - ts(a.created_at));
+  const nPendingC = allComments.filter((e) => commentPending(e, patent(e.patent_id))).length;
+  const comments = UI.cmPendingOnly ? allComments.filter((e) => commentPending(e, patent(e.patent_id))) : allComments;
   const shown = comments.slice(0, UI.moreComments ? 20 : 4);
   const commentBox = `<section class="card cm-box">
-    <div class="cm-head"><h2 class="sec-title in-card">专利中心 / 老师意见 <span class="count">${comments.length}</span></h2></div>
+    <div class="cm-head"><h2 class="sec-title in-card">专利中心 / 老师意见 <span class="count">${allComments.length}</span></h2>
+      <div class="seg mini">
+        <button class="${UI.cmPendingOnly ? '' : 'on'}" data-action="cm-filter" data-v="all">全部</button>
+        <button class="${UI.cmPendingOnly ? 'on' : ''}" data-action="cm-filter" data-v="pending">待回复 ${nPendingC}</button>
+      </div></div>
     ${shown.map((e) => {
       const p = patent(e.patent_id);
       const k = EVENT_KINDS[e.kind];
-      const isNew = ts(e.created_at) > ts(p.updated_at);
-      return `<a class="cm-row" href="#/patent/${p.id}">
+      const pend = commentPending(e, p);
+      const mineP = p.owner_id === S.me.id;
+      const status = pend
+        ? (mineP ? '<span class="badge-new">未读</span>' : '<span class="badge-wait">待回复</span>')
+        : (eventsOf(p.id).some((x) => x.author_id === p.owner_id && ts(x.created_at) > ts(e.created_at))
+          || filesOf(p.id).some((f) => f.uploaded_by === p.owner_id && ts(f.created_at) > ts(e.created_at))
+          ? '<span class="badge-ok">已回复</span>' : '<span class="badge-ok">已读</span>');
+      return `<a class="cm-row ${pend ? '' : 'handled'}" href="#/patent/${p.id}">
         <span class="cm-date">${fmtShort(e.happened_on)}</span>
         <span class="ev-dot ${k.cls}"></span>
         <span class="cm-text">${who(profile(e.author_id))} 对 ${who(profile(p.owner_id))}《${esc(p.title)}》${k.verb}${e.content ? '：' : ''}<span class="muted">${esc(e.content)}</span></span>
-        ${isNew ? '<span class="badge-new">未处理</span>' : ''}
+        ${status}
       </a>`;
-    }).join('') || '<div class="empty small">暂无意见</div>'}
+    }).join('') || `<div class="empty small">${UI.cmPendingOnly ? '所有意见都已回复 👍' : '暂无意见'}</div>`}
     ${comments.length > 4 ? `<button class="link-btn" data-action="more-comments">${UI.moreComments ? '收起' : `查看更多（共 ${comments.length} 条）`}</button>` : ''}
   </section>`;
 
@@ -341,7 +387,7 @@ function viewHome() {
       ${canCreate() ? `<button class="btn primary" data-action="new-patent">${icon.plus}新建条目</button>` : ''}
     </div>
     <div class="stats">${stats}</div>
-    ${can('comment') ? `<section class="card nt-box">
+    ${can('comment') && myNotices().length ? `<section class="card nt-box">
       <div class="cm-head"><h2 class="sec-title in-card">待查看的新动态 <span class="count ${myNotices().length ? 'hot' : ''}">${myNotices().length}</span></h2>
         ${myNotices().length ? '<button class="link-btn" data-action="dismiss-all">全部忽略</button>' : ''}</div>
       <p class="muted small nt-tip">撰写人在你上次处理之后新增的提交、修改和文件。你在该条目里留下意见或上传文件后自动消失，也可以点「忽略」。</p>
@@ -366,7 +412,7 @@ function stageBar(list) {
 function memberCard(m) {
   // 与个人页一致：按新建顺序
   const list = patentsOf(m.id).slice().sort((a, b) => ts(a.created_at) - ts(b.created_at));
-  const done = list.filter((p) => p.progress >= 100).length;
+  const done = list.filter(isDone).length;
   const nNew = list.filter((p) => newComments(p).length).length;
   const open = UI.expanded.has(m.id);
   return `<div class="card member-card ${open ? 'expanded' : ''}" data-card="${m.id}">
@@ -374,14 +420,14 @@ function memberCard(m) {
       <a class="mc-link" href="#/member/${m.id}">
         ${avatar(m, 'lg')}
         <div class="mc-who"><div class="mc-name">${esc(m.name)} <span class="role-tag">${esc(roleOf(m).label)}</span></div>
-          <div class="muted small">${list.length} 篇 · 完成撰写 ${done}${nNew ? ` · <span class="warn-text">${nNew} 篇有新意见</span>` : ''}</div></div>
+          <div class="muted small">${list.length} 篇${done ? ` · <span class="good-text">已完成 ${done}</span>` : ''}${nNew ? ` · <span class="warn-text">${nNew} 篇意见待回复</span>` : ''}</div></div>
       </a>
       ${canDelMember(m) ? `<button class="icon-btn subtle mc-del" data-action="del-member" data-id="${m.id}" title="删除成员">${icon.trash}</button>` : ''}
     </div>
     ${stageBar(list)}
     <ul class="mc-list">
-      ${list.map((p, i) => `<li class="${i >= 3 ? 'extra' : ''}"><a href="#/patent/${p.id}">
-        <span class="mc-t">${esc(p.title)}</span><span class="mc-b">${newBadge(newComments(p).length)}${noticeBadge(p)}</span>
+      ${list.map((p, i) => `<li class="${i >= 3 ? 'extra' : ''} ${isDone(p) ? 'done' : ''}"><a href="#/patent/${p.id}">
+        <span class="mc-t">${isDone(p) ? `<span class="done-ic">${icon.check}</span>` : ''}${esc(p.title)}</span><span class="mc-b">${pendingBadge(p)}${noticeBadge(p)}</span>
         ${bar(p.progress, 'thin')}<span class="mc-p">${p.progress}%</span>${pill(p.stage, 'sm')}</a></li>`).join('')}
       ${!list.length ? '<li class="more">暂无条目</li>' : ''}
     </ul>
@@ -415,9 +461,9 @@ function itemRow(p) {
   const sub = firstEvent(p.id, 'submit');
   const fb = eventsOf(p.id).find((e) => isReviewComment(e, p));
   const nf = filesOf(p.id).length;
-  return `<a class="card item-row" href="#/patent/${p.id}">
+  return `<a class="card item-row ${isDone(p) ? 'done' : ''}" href="#/patent/${p.id}">
     <div class="ir-main">
-      <div class="ir-title">${esc(p.title)} ${newBadge(newComments(p).length)}${noticeBadge(p)}</div>
+      <div class="ir-title">${esc(p.title)} ${doneBadge(p)}${pendingBadge(p)}${noticeBadge(p)}</div>
       <div class="ir-meta"><span class="tag">${esc(p.kind)}</span><span class="muted">更新于 ${relTime(p.updated_at)}</span>
         ${p.due_date ? `<span class="muted">· 截止 ${fmtDate(p.due_date)}</span>` : ''}</div>
       ${fb ? `<div class="ir-fb"><span class="ev-dot ${EVENT_KINDS[fb.kind].cls}"></span><b>${fmtShort(fb.happened_on)} ${esc(profile(fb.author_id)?.name || '')}：</b>${esc(fb.content)}</div>` : ''}
@@ -447,12 +493,14 @@ function viewPatent(p) {
   const timeline = evs.map((e) => {
     const k = EVENT_KINDS[e.kind] || EVENT_KINDS.note;
     const fromOther = isReviewComment(e, p);
-    const isNew = fromOther && ts(e.created_at) > ts(p.updated_at);
+    const pend = fromOther && commentPending(e, p);
+    const isNew = pend && p.owner_id === S.me.id;
+    const isWait = pend && p.owner_id !== S.me.id;
     return `<li class="tl-item ${fromOther ? 'from-other' : ''} ${nIds.has(e.id) ? 'is-notice' : ''}">
       <span class="ev-dot ${k.cls}"></span>
       <div class="tl-body">
         <div class="tl-top"><b>${k.label}</b>${who(profile(e.author_id))}<span class="muted">${fmtDate(e.happened_on)}</span>
-          ${isNew ? '<span class="badge-new">新</span>' : ''}${nIds.has(e.id) ? '<span class="badge-notice">新动态</span>' : ''}
+          ${isNew ? '<span class="badge-new">新</span>' : ''}${isWait ? '<span class="badge-wait">待回复</span>' : ''}${nIds.has(e.id) ? '<span class="badge-notice">新动态</span>' : ''}
           ${canDelEvent(e, p) ? `<button class="icon-btn subtle" data-action="del-event" data-id="${e.id}" title="删除">${icon.trash}</button>` : ''}</div>
         ${e.content ? `<div class="tl-content">${esc(e.content)}</div>` : ''}
       </div></li>`;
@@ -486,7 +534,7 @@ function viewPatent(p) {
     <div class="crumbs"><a href="#/">总览</a>${icon.chevron}<a href="#/member/${owner?.id}">${esc(owner?.name || '')}</a>${icon.chevron}<span class="clip">${esc(p.title)}</span></div>
     <div class="page-head detail-head">
       <div>
-        <div class="tags"><span class="tag">${esc(p.kind)}</span>${pill(p.stage)}${newBadge(nNew)}</div>
+        <div class="tags"><span class="tag">${esc(p.kind)}</span>${pill(p.stage)}${pendingBadge(p)}</div>
         <h1 class="detail-title">${esc(p.title)}</h1>
         <p class="muted">撰写人 ${esc(owner?.name || '')} · 创建于 ${fmtDate(p.created_at)} · 更新于 ${relTime(p.updated_at)}</p>
       </div>
@@ -511,6 +559,9 @@ function viewPatent(p) {
       <div class="ov-cell"><div class="ov-k">最近意见</div><div class="ov-v">${fb ? fmtDate(fb.happened_on) : '—'}</div></div>
       <div class="ov-cell"><div class="ov-k">截止日期</div><div class="ov-v">${p.due_date ? fmtDate(p.due_date) : '—'}</div></div>
     </div>
+    ${isDone(p) ? `<div class="done-bar">${icon.check}<span>该条目已完成（${esc(p.stage)}）</span></div>` : ''}
+    ${nNew && p.owner_id === S.me.id ? `<div class="notice-bar mine">${icon.bell}<span>你有 <b>${nNew}</b> 条新意见。添加记录或上传文件回复后会自动消除；只是通知性质的意见，可以直接点「知道了」。</span>
+      <button class="btn sm" data-action="ack" data-id="${p.id}">知道了</button></div>` : ''}
     ${nItems.length ? `<div class="notice-bar">${icon.bell}<span>${who(owner)} 在你上次处理之后有 <b>${nItems.length}</b> 条新动态：${esc(noticeSummary(nItems))}。留下意见后会自动标为已处理。</span>
       <button class="btn sm" data-action="dismiss" data-id="${p.id}">标为已处理</button></div>` : ''}
     ${note}
@@ -583,20 +634,31 @@ function afterRender() {
 }
 
 // ======================= 全部条目 =======================
-const F = { q: '', owner: '', stage: '', kind: '' };
+const F = { q: '', owner: '', stage: '', kind: '', flag: '' };
+const FLAGS = [['submitted', '已交专利中心'], ['done', '已完成'], ['notdone', '未完成'], ['pending', '意见待回复']];
+const flagOk = (p) => {
+  switch (F.flag) {
+    case 'submitted': return !!lastEvent(p.id, 'submit');
+    case 'done': return isDone(p);
+    case 'notdone': return !isDone(p);
+    case 'pending': return newComments(p).length > 0;
+    default: return true;
+  }
+};
 
 function viewAll() {
   const sel = (key, opts, label) =>
     `<select data-filter="${key}"><option value="">${label}</option>${opts.map(([v, t]) => `<option value="${esc(v)}" ${F[key] === v ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
   const owners = S.profiles.filter((p) => patentsOf(p.id).length || p.show_on_board);
   return `
-    <div class="page-head"><div><h1>全部条目</h1><p class="muted">共 ${S.patents.length} 条</p></div>
+    <div class="page-head"><div><h1>全部条目</h1><p class="muted">共 ${S.patents.length} 条 · <span data-count></span></p></div>
       ${canCreate() ? `<button class="btn primary" data-action="new-patent">${icon.plus}新建条目</button>` : ''}</div>
     <div class="filters">
       <label class="search">${icon.search}<input data-filter="q" placeholder="搜索名称" value="${esc(F.q)}"></label>
       ${sel('owner', owners.map((p) => [p.id, p.name]), '全部撰写人')}
       ${sel('stage', STAGES.map((s) => [s.name, s.name]), '全部阶段')}
       ${sel('kind', KINDS.map((k) => [k, k]), '全部类型')}
+      ${sel('flag', FLAGS, '全部状态')}
     </div>
     <div class="card table-card"><table class="table">
       <thead><tr><th class="num">#</th><th>名称</th><th>撰写人</th><th>进度</th><th>阶段</th><th>提交时间</th><th>最近意见</th><th class="num">文件</th></tr></thead>
@@ -607,15 +669,16 @@ function tableRows() {
   const order = new Map(S.profiles.map((p, i) => [p.id, i]));
   const list = S.patents
     .filter((p) => (!F.q || p.title.toLowerCase().includes(F.q.toLowerCase()))
-      && (!F.owner || p.owner_id === F.owner) && (!F.stage || p.stage === F.stage) && (!F.kind || p.kind === F.kind))
+      && (!F.owner || p.owner_id === F.owner) && (!F.stage || p.stage === F.stage) && (!F.kind || p.kind === F.kind) && flagOk(p))
     .sort((a, b) => (order.get(a.owner_id) ?? 0) - (order.get(b.owner_id) ?? 0) || String(a.created_at).localeCompare(String(b.created_at)));
+  queueMicrotask(() => { const c = root.querySelector('[data-count]'); if (c) c.textContent = `当前显示 ${list.length} 条`; });
   if (!list.length) return '<tr><td colspan="8" class="empty">没有匹配的条目</td></tr>';
   return list.map((p, i) => {
     const sub = firstEvent(p.id, 'submit');
     const fb = eventsOf(p.id).find((e) => isReviewComment(e, p));
-    return `<tr data-href="#/patent/${p.id}">
+    return `<tr data-href="#/patent/${p.id}" class="${isDone(p) ? 'done' : ''}">
       <td class="num muted">${i + 1}</td>
-      <td class="t-title"><span class="tag sm">${esc(p.kind)}</span>${esc(p.title)} ${newBadge(newComments(p).length)}${noticeBadge(p)}</td>
+      <td class="t-title"><span class="tag sm">${esc(p.kind)}</span>${isDone(p) ? `<span class="done-ic">${icon.check}</span>` : ''}${esc(p.title)} ${pendingBadge(p)}${noticeBadge(p)}</td>
       <td class="nowrap">${esc(profile(p.owner_id)?.name || '')}</td>
       <td class="t-prog">${bar(p.progress, 'thin')}<span>${p.progress}%</span></td>
       <td>${pill(p.stage)}</td>
@@ -1074,6 +1137,8 @@ const actions = {
   menu(el) { const m = el.nextElementSibling; m.hidden = !m.hidden; },
   bell(el) { const m = el.nextElementSibling; m.hidden = !m.hidden; },
   async dismiss(el) { await run(() => api.markSeen([el.dataset.id]), '已忽略'); },
+  async ack(el) { await run(() => api.markSeen([el.dataset.id]), '已标为已读'); },
+  'cm-filter'(el) { UI.cmPendingOnly = el.dataset.v === 'pending'; UI.moreComments = UI.cmPendingOnly; render(); },
   async 'dismiss-all'() {
     const ids = myNotices().map((n) => n.p.id);
     if (ids.length) await run(() => api.markSeen(ids), `已忽略 ${ids.length} 篇的新动态`);

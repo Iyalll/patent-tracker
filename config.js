@@ -28,8 +28,8 @@ window.APP_CONFIG = {
     { name: '导师审核',       color: '#7048e8', bg: '#f3f0ff' },   // 紫
     { name: '交专利中心审核', color: '#212529', bg: '#e9ecef' },   // 黑
     { name: '返回修改',       color: '#e03131', bg: '#fff5f5' },   // 红
-    { name: '已提交受理',     color: '#1c7ed6', bg: '#e7f5ff' },   // 蓝
-    { name: '已授权/登记',    color: '#2f9e44', bg: '#ebfbee' },   // 绿
+    { name: '已提交受理',     color: '#1c7ed6', bg: '#e7f5ff', done: true },   // 蓝；done: true = 视为「已完成」
+    { name: '已授权/登记',    color: '#2f9e44', bg: '#ebfbee', done: true },   // 绿
     { name: '暂停',           color: '#adb5bd', bg: '#f1f3f5' },   // 灰
   ],
 };

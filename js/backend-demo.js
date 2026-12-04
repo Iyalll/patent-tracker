@@ -197,7 +197,7 @@ export function createDemoBackend() {
         files: db.files.map(({ data, ...f }) => ({ ...f, _hasData: !!data })),
         roster: mgr ? db.roster : [],
         settings: mgr ? db.settings : [],
-        marks: (db.marks || []).filter((m) => m.user_id === session?.userId),
+        marks: db.marks || [],
       }));
     },
 

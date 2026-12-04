@@ -194,7 +194,7 @@ export function createSupabaseBackend(cfg) {
         rest('files?select=*&order=created_at.desc'),
         rest('roster?select=*&order=created_at.asc'),        // 非管理员读到的是空列表
         rest('app_settings?select=*'),
-        rest('notice_marks?select=patent_id,seen_at').catch(() => []),   // 旧数据库未升级时不影响使用
+        rest('notice_marks?select=user_id,patent_id,seen_at').catch(() => []),   // 旧数据库未升级时不影响使用
       ]);
       return { roles, profiles, patents, events, files, roster, settings, marks };
     },
