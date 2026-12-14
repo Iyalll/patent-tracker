@@ -542,3 +542,50 @@ a.stat:hover .stat-k svg { opacity: .7; transform: translateX(2px); }
 .notice-bar.mine > svg { color: #e03131; }
 @media (max-width: 1000px) { .stats { grid-template-columns: repeat(3, 1fr); } }
 @media (max-width: 640px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+
+/* ---------- 文件类型标签 ---------- */
+.ftype { flex-shrink: 0; display: inline-grid; place-items: center; min-width: 38px; height: 22px; padding: 0 5px; border-radius: 5px;
+  font: 700 10.5px/1 ui-monospace, Consolas, monospace; letter-spacing: .02em; color: #fff; background: #868e96; }
+.ftype.ft-word { background: #1c5fd1; }
+.ftype.ft-pdf { background: #d6336c; }
+.ftype.ft-zip { background: #e8890c; }
+.ftype.ft-img { background: #2f9e44; }
+.ftype.ft-text { background: #5c6670; }
+.ftype.ft-xls { background: #1e7b46; }
+.ftype.ft-ppt { background: #d9480f; }
+.file-pick .ftype { min-width: 42px; height: 26px; }
+
+/* ---------- 预览框 ---------- */
+.pv-head { gap: 6px; padding: 5px 6px 5px 8px; min-height: 42px; }
+.pv-head .icon-btn { width: 28px; height: 28px; }
+.pv-nav { display: inline-flex; align-items: center; gap: 0; border-left: 1px solid var(--line-2); padding-left: 4px; }
+.pv-nav svg { width: 15px; height: 15px; }
+.pv-count { font-size: 12px; color: var(--muted); min-width: 38px; text-align: center; font-variant-numeric: tabular-nums; }
+.pv-zoom { display: inline-flex; align-items: center; border-left: 1px solid var(--line-2); border-right: 1px solid var(--line-2); padding: 0 4px; }
+.pv-zoom.off { display: none; }
+.pv-zoom .icon-btn { font-size: 17px; font-weight: 500; }
+.pv-zl { border: 0; background: transparent; font: 500 12px/1 var(--font); color: var(--muted); min-width: 42px; height: 26px; border-radius: 6px; cursor: pointer; font-variant-numeric: tabular-nums; }
+.pv-zl:hover { background: var(--line-2); color: var(--text); }
+.pv-box:not(.full) .pv-body { resize: vertical; min-height: 260px; max-height: 92vh; }
+.pv-box:not(.full)::after { content: "拖动右下角可调整高度"; display: block; font-size: 11px; color: #adb5bd; text-align: right; padding: 2px 8px 3px; background: #fff; border-top: 1px solid var(--line-2); }
+.pv-zoomable { zoom: var(--pvz, 1); }
+.pv-center.pv-zoomable .pv-img { max-height: none; }
+.pv-note { font: 12px/1.6 var(--font); color: #8a5a00; background: #fff8e6; border: 1px solid #ffe8a3; border-radius: 6px; padding: 6px 10px; margin-bottom: 14px; }
+.pv-doc-plain p, .pv-doc-plain td { white-space: pre-wrap; }
+
+/* ---------- 压缩包预览 ---------- */
+.pv-zip { display: flex; flex-direction: column; height: 100%; }
+.pv-zip-list { flex: none; max-height: 38%; overflow: auto; background: #fff; border-bottom: 1px solid var(--line); padding: 4px 6px 6px; }
+.pv-zip-head { font-size: 12px; color: var(--muted); padding: 4px 6px 6px; position: sticky; top: -4px; background: #fff; z-index: 1; }
+.pv-zip-item { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: transparent; font: inherit; color: inherit; text-align: left; padding: 5px 6px; border-radius: 6px; cursor: pointer; }
+.pv-zip-item:hover { background: #f4f6f5; }
+.pv-zip-item.on { background: var(--accent-soft); }
+.pv-zip-item.dim { opacity: .6; }
+.pv-zip-name { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 13px; line-height: 1.35; }
+.pv-zip-name > span, .pv-zip-name em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-zip-name em { font-style: normal; font-size: 11.5px; color: var(--muted); }
+.pv-zip-size { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.pv-zip-pane { flex: 1; min-height: 0; overflow: auto; position: relative; }
+.pv-box.full .pv-zip { flex-direction: row; }
+.pv-box.full .pv-zip-list { max-height: none; width: 280px; border-bottom: 0; border-right: 1px solid var(--line); }
+@media (max-width: 640px) { .pv-nav .pv-count { display: none; } .pv-box:not(.full)::after { display: none; } }

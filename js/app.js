@@ -3,7 +3,7 @@ import {
   esc, fmtDate, fmtShort, today, relTime, fmtSize, avatar, avatarColor, icon,
   toast, openModal, confirmDialog, busy,
 } from './ui.js';
-import { buildPreview, previewKind } from './preview.js';
+import { buildPreview, previewKind, typeLabel } from './preview.js';
 
 const cfg = window.APP_CONFIG;
 const STAGES = cfg.STAGES;
@@ -23,9 +23,11 @@ const PERMS = [
   ['can_manage', '可管理', '管理账号（直接建号、重置密码）、人员名单、角色和注册设置'],
 ];
 const PREVIEW_AUTO_MB = 8;
+const lsNum = (k, d) => { const v = parseFloat(localStorage.getItem(k)); return Number.isFinite(v) ? v : d; };
 
 const S = { me: null, roles: [], profiles: [], roster: [], settings: [], patents: [], events: [], files: [], marks: [], loaded: false };
-const UI = { expanded: new Set(), moreComments: false, cmPendingOnly: false, preview: {}, pvForce: new Set(), loginTab: 'login', regInfo: null, booted: false };
+const UI = { expanded: new Set(), moreComments: false, cmPendingOnly: false, preview: {}, pvForce: new Set(), loginTab: 'login', regInfo: null, booted: false,
+  zoom: lsNum('pt_pv_zoom', 1), pvHeight: lsNum('pt_pv_height', 560) };
 // 视为「已完成」的阶段：config.js 里 STAGES 带 done: true 的项；都没标时默认这两个
 const DONE_STAGES = STAGES.some((s) => s.done) ? STAGES.filter((s) => s.done).map((s) => s.name) : ['已提交受理', '已授权/登记'];
 const isDone = (p) => DONE_STAGES.includes(p.stage);
@@ -513,7 +515,7 @@ function viewPatent(p) {
 
   const files = fs.map((f) => `<li class="file-item ${f.id === pvId ? 'on' : ''}">
       <button class="file-pick" data-action="pv-file" data-id="${f.id}" title="预览">
-        <span class="file-ic">${icon.file}</span>
+        <span class="ftype ${typeLabel(f.name).cls}">${esc(typeLabel(f.name).text)}</span>
         <span class="file-main"><span class="file-name">${esc(f.name)}</span>
           <span class="muted small">${nIds.has(f.id) ? '<span class="badge-notice">新</span> ' : ''}${fmtSize(f.size)} · ${esc(profile(f.uploaded_by)?.name || '')} · ${relTime(f.created_at)}${f.note ? ` · ${esc(f.note)}` : ''}</span></span>
       </button>
@@ -587,12 +589,7 @@ function viewPatent(p) {
 
       <section class="card files-card">
         <h2 class="sec-title in-card">文件 <span class="count">${fs.length}</span></h2>
-        ${pvFile ? `<div class="pv-box" data-pv="${pvFile.id}">
-          <div class="pv-head"><span class="pv-name" title="${esc(pvFile.name)}">${esc(pvFile.name)}</span>
-            <button class="icon-btn" data-action="pv-full" data-id="${pvFile.id}" title="全屏预览">${icon.expand}</button>
-            <button class="icon-btn" data-action="dl-file" data-id="${pvFile.id}" title="下载">${icon.download}</button></div>
-          <div class="pv-body"><div class="pv-msg">加载预览…</div></div>
-        </div>` : ''}
+        ${pvFile ? pvBoxHtml(pvFile) : ''}
         ${canUpload(p) ? `<label class="dropzone" data-drop="${p.id}">
           <input type="file" multiple data-change="upload" data-id="${p.id}" hidden>
           ${icon.upload}<span>点击或拖拽文件上传${editable ? '' : '（批注文件）'}</span><span class="muted small">单个文件 ≤ ${cfg.MAX_FILE_MB} MB</span>
@@ -604,11 +601,44 @@ function viewPatent(p) {
 }
 
 // ---------- 文件预览 ----------
+function pvHeadHtml(f, full) {
+  const files = filesOf(f.patent_id);
+  const i = files.findIndex((x) => x.id === f.id);
+  const t = typeLabel(f.name);
+  const k = previewKind(f.name);
+  return `<span class="ftype ${t.cls}">${esc(t.text)}</span>
+    <span class="pv-name" title="${esc(f.name)}">${esc(f.name)}</span>
+    ${files.length > 1 ? `<span class="pv-nav">
+      <button class="icon-btn" data-action="pv-step" data-d="-1" title="上一个文件">${icon.back}</button>
+      <span class="pv-count">${i + 1} / ${files.length}</span>
+      <button class="icon-btn" data-action="pv-step" data-d="1" title="下一个文件">${icon.chevron}</button></span>` : ''}
+    <span class="pv-zoom ${k === 'pdf' || !k ? 'off' : ''}" title="缩放">
+      <button class="icon-btn" data-action="pv-zoom" data-d="-1" title="缩小">−</button>
+      <button class="pv-zl" data-action="pv-zoom" data-d="0" title="恢复 100%">${Math.round(UI.zoom * 100)}%</button>
+      <button class="icon-btn" data-action="pv-zoom" data-d="1" title="放大">+</button></span>
+    ${full ? '' : `<button class="icon-btn" data-action="pv-full" title="全屏预览">${icon.expand}</button>`}
+    <button class="icon-btn" data-action="dl-file" data-id="${f.id}" title="下载">${icon.download}</button>`;
+}
+
+function pvBoxHtml(f, full = false) {
+  return `<div class="pv-box ${full ? 'full' : ''}" data-pv="${f.id}">
+    <div class="pv-head">${pvHeadHtml(f, full)}</div>
+    <div class="pv-body" style="--pvz:${UI.zoom};${full ? '' : `height:${UI.pvHeight}px`}"><div class="pv-msg">加载预览…</div></div>
+  </div>`;
+}
+
+// 在同一个预览框里换文件（不重绘整页）
+function mountPreview(box, f) {
+  box.dataset.pv = f.id;
+  box.querySelector('.pv-head').innerHTML = pvHeadHtml(f, box.classList.contains('full'));
+  fillPreview(box, f);
+}
+
 async function fillPreview(box, file, force = false) {
   const body = box.querySelector('.pv-body');
   const kind = previewKind(file.name);
   if (!kind) {
-    body.innerHTML = `<div class="pv-msg">该格式暂不支持在线预览<br><span class="small">支持 PDF、Word(.docx)、图片、文本</span></div>`;
+    body.innerHTML = `<div class="pv-msg">该格式暂不支持在线预览<br><span class="small">支持 PDF、Word（.docx / .doc）、压缩包（.zip）、图片、文本</span></div>`;
     return;
   }
   if (!force && !UI.pvForce.has(file.id) && file.size > PREVIEW_AUTO_MB * 1024 * 1024) {
@@ -625,11 +655,23 @@ async function fillPreview(box, file, force = false) {
   }
 }
 
+let pvObserver;
 function afterRender() {
   const box = root.querySelector('[data-pv]');
   if (box) {
     const f = S.files.find((x) => x.id === box.dataset.pv);
     if (f) fillPreview(box, f);
+    // 记住拖动后的预览框高度
+    pvObserver?.disconnect();
+    let t;
+    pvObserver = new ResizeObserver(([en]) => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        const h = Math.round(en.target.getBoundingClientRect().height);
+        if (h > 150 && Math.abs(h - UI.pvHeight) > 4) { UI.pvHeight = h; localStorage.setItem('pt_pv_height', h); }
+      }, 300);
+    });
+    pvObserver.observe(box.querySelector('.pv-body'));
   }
 }
 
@@ -1187,7 +1229,11 @@ const actions = {
   'pv-file'(el) {
     const f = S.files.find((x) => x.id === el.dataset.id);
     UI.preview[f.patent_id] = f.id;
-    render();
+    const box = root.querySelector('.pv-box:not(.full)');
+    if (!box) return render();
+    root.querySelectorAll('.file-item').forEach((li) => li.classList.toggle('on', li.contains(el)));
+    mountPreview(box, f);
+    box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   },
   'pv-load'(el) {
     UI.pvForce.add(el.dataset.id);
@@ -1195,12 +1241,32 @@ const actions = {
     fillPreview(box, S.files.find((x) => x.id === el.dataset.id), true);
   },
   'pv-full'(el) {
-    const f = S.files.find((x) => x.id === el.dataset.id);
+    const f = S.files.find((x) => x.id === el.closest('[data-pv]').dataset.pv);
     openModal({
-      title: f.name, wide: true, cls: 'xl',
-      body: `<div class="pv-box full" data-pv="${f.id}"><div class="pv-body"></div></div>`,
+      title: '文件预览', wide: true, cls: 'xl',
+      body: pvBoxHtml(f, true),
       onMount(m) { fillPreview(m.querySelector('[data-pv]'), f, true); },
     });
+  },
+  'pv-step'(el) {
+    const box = el.closest('[data-pv]');
+    const cur = S.files.find((x) => x.id === box.dataset.pv);
+    const files = filesOf(cur.patent_id);
+    const i = files.findIndex((x) => x.id === cur.id);
+    const next = files[(i + +el.dataset.d + files.length) % files.length];
+    if (!box.classList.contains('full')) {
+      UI.preview[cur.patent_id] = next.id;
+      root.querySelectorAll('.file-item').forEach((li) =>
+        li.classList.toggle('on', li.querySelector('[data-action=pv-file]')?.dataset.id === next.id));
+    }
+    mountPreview(box, next);
+  },
+  'pv-zoom'(el) {
+    const d = +el.dataset.d;
+    UI.zoom = d === 0 ? 1 : Math.min(2, Math.max(0.5, Math.round((UI.zoom + d * 0.1) * 10) / 10));
+    localStorage.setItem('pt_pv_zoom', UI.zoom);
+    document.querySelectorAll('.pv-body').forEach((b) => b.style.setProperty('--pvz', UI.zoom));
+    document.querySelectorAll('.pv-zl').forEach((b) => { b.textContent = Math.round(UI.zoom * 100) + '%'; });
   },
   'del-member'(el) { deleteMemberForm(profile(el.dataset.id)); },
   'create-account'(el) { createAccountForm(el.dataset.roster); },
