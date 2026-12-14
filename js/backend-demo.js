@@ -38,23 +38,24 @@ function seed() {
     R('张三', ['三哥'], 'admin', u1), R('李四', ['小李'], 'student', u2), R('王五', [], 'student', u3),
     R('陈老师', ['陈明', '专利中心'], 'teacher', u4), R('赵六', ['小赵', 'zhaoliu'], 'student'),
   ];
-  const T = (owner, title, progress, stage, kind = '发明专利', age = 20) => ({
-    id: uid(), title, kind, owner_id: owner, progress, stage, due_date: null, description: '',
+  const T = (owner, title, progress, stage, kind = '发明专利', age = 20, due = null, desc = '') => ({
+    id: uid(), title, kind, owner_id: owner, progress, stage, due_date: due, description: desc,
     created_by: owner, created_at: daysAgo(age), updated_at: daysAgo(Math.max(1, age - 12)),
   });
+  const futureDate = (n) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
   const patents = [
-    T(u1, '一种基于维修事件时间不确定性的装备退化训练样本构建方法', 100, '交专利中心审核', '发明专利', 30),
-    T(u1, '一种基于故障语义锚点的跨型号装备故障理解与检索方法', 45, '撰写中'),
-    T(u1, '一种根因不确定条件下的装备检查与维修联合决策方法', 20, '撰写中'),
-    T(u1, '一种面向部件流转的装备健康状态迁移与一致性校验方法', 0, '撰写中'),
-    T(u2, '一种非运行事件后装备健康预测模型的适用性判定方法', 60, '导师审核'),
-    T(u2, '一种基于检查反馈的装备告警事件级阈值自适应方法', 10, '撰写中'),
-    T(u2, '设备维护跨文档条件检索系统', 100, '已提交受理', '软件著作权', 28),
-    T(u3, '一种面向航空发动机维修事件的异步多模态证据对齐与检索方法', 100, '返回修改', '发明专利', 32),
-    T(u3, '一种基于发动机构型与维修文档适用性约束的多模态检索方法', 35, '撰写中'),
-    T(u3, '一种基于诊断不确定性与检查信息增益的航空发动机故障追溯方法', 15, '撰写中'),
-    T(u3, '一种考虑故障不确定性与维修恢复效果的航空发动机维修动作联合优化方法', 0, '撰写中'),
-    T(u3, '一种基于部件谱系与构型变更的航空发动机健康状态继承方法', 0, '暂停'),
+    T(u1, '一种基于维修事件时间不确定性的装备退化训练样本构建方法', 100, '交专利中心审核', '发明专利', 30, futureDate(5), '航空装备智能运维专项'),
+    T(u1, '一种基于故障语义锚点的跨型号装备故障理解与检索方法', 45, '撰写中', '发明专利', 20, futureDate(18), '国家自然基金面上项目'),
+    T(u1, '一种根因不确定条件下的装备检查与维修联合决策方法', 20, '撰写中', '发明专利', 18),
+    T(u1, '一种面向部件流转的装备健康状态迁移与一致性校验方法', 0, '撰写中', '发明专利', 15),
+    T(u2, '一种非运行事件后装备健康预测模型的适用性判定方法', 60, '导师审核', '发明专利', 22, futureDate(3), '重点研发子课题'),
+    T(u2, '一种基于检查反馈的装备告警事件级阈值自适应方法', 10, '撰写中', '发明专利', 14),
+    T(u2, '设备维护跨文档条件检索系统', 100, '已提交受理', '软件著作权', 28, dateAgo(2), '已完成软著登记材料提交'),
+    T(u3, '一种面向航空发动机维修事件的异步多模态证据对齐与检索方法', 100, '返回修改', '发明专利', 32, dateAgo(3), '航空发动机 PHM 项目'),
+    T(u3, '一种基于发动机构型与维修文档适用性约束的多模态检索方法', 35, '撰写中', '发明专利', 19),
+    T(u3, '一种基于诊断不确定性与检查信息增益的航空发动机故障追溯方法', 15, '撰写中', '发明专利', 16),
+    T(u3, '一种考虑故障不确定性与维修恢复效果的航空发动机维修动作联合优化方法', 0, '撰写中', '发明专利', 12),
+    T(u3, '一种基于部件谱系与构型变更的航空发动机健康状态继承方法', 0, '暂停', '发明专利', 25),
   ];
   const E = (p, kind, content, d, author) => ({
     id: uid(), patent_id: p.id, kind, content, happened_on: dateAgo(d), author_id: author, created_at: daysAgo(d),
@@ -311,14 +312,38 @@ export function createDemoBackend() {
       db.events.push(e); persist(); return delay(clone(e));
     },
 
+    async updateEvent(id, patch) {
+      const e = db.events.find((x) => x.id === id);
+      if (!e) throw new Error('记录不存在');
+      const ok = perm('edit_all') || (e.author_id === session.userId && (canWrite(e.patent_id) || perm('comment')));
+      if (!ok) deny();
+      const nextKind = patch.kind || e.kind;
+      if (!perm('edit_all') && !canWrite(e.patent_id) && !['feedback', 'advisor', 'note'].includes(nextKind)) deny();
+      const allowed = {};
+      if ('kind' in patch) allowed.kind = nextKind;
+      if ('content' in patch) allowed.content = patch.content;
+      if ('happened_on' in patch) allowed.happened_on = patch.happened_on;
+      Object.assign(e, allowed);
+      persist(); return delay(clone(e));
+    },
+
     async deleteEvent(id) {
       const e = db.events.find((x) => x.id === id);
       if (!(perm('edit_all') || (e.author_id === session.userId && (canWrite(e.patent_id) || perm('comment'))))) deny();
       db.events = db.events.filter((x) => x.id !== id); persist(); return delay();
     },
 
-    async uploadFile(patentId, file, note = '') {
+    async updateFile(id, patch) {
+      const f = db.files.find((x) => x.id === id);
+      if (!f) throw new Error('文件不存在');
+      if (!(perm('edit_all') || (f.uploaded_by === session.userId && (canWrite(f.patent_id) || perm('comment'))))) deny();
+      if ('note' in patch) f.note = patch.note;
+      persist(); return delay(clone(f));
+    },
+
+    async uploadFile(patentId, file, note = '', onProgress = null) {
       if (!(canWrite(patentId) || perm('comment'))) deny();
+      if (onProgress) onProgress(30);
       let data = null;
       if (file.size <= 1.5 * 1024 * 1024) {
         data = await new Promise((res, rej) => {
@@ -326,11 +351,13 @@ export function createDemoBackend() {
           fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(file);
         });
       }
+      if (onProgress) onProgress(100);
       const f = { id: uid(), patent_id: patentId, name: file.name, storage_path: uid(), size: file.size,
         mime: file.type || '', note, uploaded_by: session.userId, created_at: now(), data };
       db.files.push(f);
       try { persist(); } catch (e) { db.files.pop(); throw e; }
-      return delay();
+      const { data: _d, ...meta } = f;
+      return delay(clone({ ...meta, _hasData: !!_d }));
     },
 
     async fileUrl(f) {

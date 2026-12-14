@@ -48,13 +48,17 @@ as $$
       when 'manage'   then r.can_manage
       else false end
     from public.profiles p join public.roles r on r.key = p.role
-    where p.id = auth.uid()), false);
+    where p.id = (select auth.uid())), false);
 $$;
+revoke execute on function public.perm(text) from public, anon;
+grant execute on function public.perm(text) to authenticated;
 
 create or replace function public.is_admin()
 returns boolean
 language sql stable security definer set search_path = public
 as $$ select public.perm('manage'); $$;
+revoke execute on function public.is_admin() from public, anon;
+grant execute on function public.is_admin() to authenticated;
 
 -- 普通成员只能改自己的显示名；角色、首页显示、排序只有管理者能改
 create or replace function public.guard_profile_update()
@@ -148,7 +152,10 @@ begin
     v_rid := null;
   end;
   if v_rid is not null then
-    select * into r from public.roster where id = v_rid and user_id is null;
+    select * into r from public.roster where id = v_rid for update;
+    if r.id is null or r.user_id is not null then
+      raise exception '该名单记录已注册或不存在';
+    end if;
   end if;
   if r.id is null then
     v_name := coalesce(nullif(new.raw_user_meta_data->>'name', ''), split_part(new.email, '@', 1));
@@ -216,7 +223,7 @@ create table if not exists public.patents (
 create index if not exists patents_owner_idx on public.patents(owner_id);
 
 create or replace function public.touch_updated_at()
-returns trigger language plpgsql as $$
+returns trigger language plpgsql set search_path = public as $$
 begin
   new.updated_at = now();
   return new;
@@ -238,6 +245,33 @@ create table if not exists public.events (
   created_at  timestamptz not null default now()
 );
 create index if not exists events_patent_idx on public.events(patent_id);
+create index if not exists events_patent_order_idx on public.events(patent_id, happened_on desc, created_at desc);
+create index if not exists events_author_idx on public.events(author_id);
+
+-- 防止绕过前端篡改记录所属条目、作者或无权限的记录类型
+create or replace function public.guard_event_update()
+returns trigger
+language plpgsql security definer set search_path = public
+as $$
+begin
+  if auth.uid() is not null and not public.perm('edit_all') then
+    if new.patent_id is distinct from old.patent_id
+       or new.author_id is distinct from old.author_id
+       or new.created_at is distinct from old.created_at then
+      raise exception '不能修改记录所属条目或作者';
+    end if;
+    if not public.can_write_patent(old.patent_id)
+       and not (public.perm('comment') and new.kind in ('feedback', 'advisor', 'note')) then
+      raise exception '没有权限修改为该记录类型';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists guard_event_update on public.events;
+create trigger guard_event_update
+  before update on public.events
+  for each row execute function public.guard_event_update();
 
 -- ---------- 7. 文件（实体在 Storage 的 patent-files 桶） ----------
 create table if not exists public.files (
@@ -252,6 +286,32 @@ create table if not exists public.files (
   created_at   timestamptz not null default now()
 );
 create index if not exists files_patent_idx on public.files(patent_id);
+create index if not exists files_uploader_idx on public.files(uploaded_by);
+
+-- 普通用户更新文件记录时只允许改备注
+create or replace function public.guard_file_update()
+returns trigger
+language plpgsql security definer set search_path = public
+as $$
+begin
+  if auth.uid() is not null and not public.perm('edit_all') then
+    if new.patent_id is distinct from old.patent_id
+       or new.name is distinct from old.name
+       or new.storage_path is distinct from old.storage_path
+       or new.size is distinct from old.size
+       or new.mime is distinct from old.mime
+       or new.uploaded_by is distinct from old.uploaded_by
+       or new.created_at is distinct from old.created_at then
+      raise exception '只能修改文件备注';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists guard_file_update on public.files;
+create trigger guard_file_update
+  before update on public.files
+  for each row execute function public.guard_file_update();
 
 -- ---------- 7b. 通知已读标记（审核人「忽略」某条目的新动态；每人一份） ----------
 create table if not exists public.notice_marks (
@@ -268,8 +328,10 @@ returns boolean
 language sql stable security definer set search_path = public
 as $$
   select public.perm('edit_all')
-      or (public.perm('own') and exists (select 1 from public.patents where id = pid and owner_id = auth.uid()));
+      or (public.perm('own') and exists (select 1 from public.patents where id = pid and owner_id = (select auth.uid())));
 $$;
+revoke execute on function public.can_write_patent(uuid) from public, anon;
+grant execute on function public.can_write_patent(uuid) to authenticated;
 
 -- 存储路径形如 <条目id>/<文件名>
 create or replace function public.can_write_patent_path(objname text)
@@ -282,6 +344,8 @@ as $$
     else public.perm('edit_all')
   end;
 $$;
+revoke execute on function public.can_write_patent_path(text) from public, anon;
+grant execute on function public.can_write_patent_path(text) to authenticated;
 
 revoke all on public.roles, public.profiles, public.roster, public.app_settings,
               public.patents, public.events, public.files, public.notice_marks from anon;
@@ -313,8 +377,8 @@ drop policy if exists profiles_select on public.profiles;
 create policy profiles_select on public.profiles for select to authenticated using (true);
 drop policy if exists profiles_update on public.profiles;
 create policy profiles_update on public.profiles for update to authenticated
-  using (id = auth.uid() or public.perm('manage'))
-  with check (id = auth.uid() or public.perm('manage'));
+  using (id = (select auth.uid()) or public.perm('manage'))
+  with check (id = (select auth.uid()) or public.perm('manage'));
 
 -- roster / app_settings：仅管理者
 drop policy if exists roster_manage on public.roster;
@@ -329,42 +393,50 @@ drop policy if exists patents_select on public.patents;
 create policy patents_select on public.patents for select to authenticated using (true);
 drop policy if exists patents_insert on public.patents;
 create policy patents_insert on public.patents for insert to authenticated
-  with check (public.perm('edit_all') or (public.perm('own') and owner_id = auth.uid()));
+  with check (public.perm('edit_all') or (public.perm('own') and owner_id = (select auth.uid())));
 drop policy if exists patents_update on public.patents;
 create policy patents_update on public.patents for update to authenticated
   using (public.can_write_patent(id))
-  with check (public.perm('edit_all') or (public.perm('own') and owner_id = auth.uid()));
+  with check (public.perm('edit_all') or (public.perm('own') and owner_id = (select auth.uid())));
 drop policy if exists patents_delete on public.patents;
 create policy patents_delete on public.patents for delete to authenticated
   using (public.can_write_patent(id));
 
 -- events：能写该条目的人可加任意记录；「可审核」的人可给任何条目加 意见 / 批注 / 备注
---         删除：自己加的（且仍有相应权限），或「修改所有」
+--         修改 / 删除：自己加的（且仍有相应权限），或「修改所有」
 drop policy if exists events_select on public.events;
 create policy events_select on public.events for select to authenticated using (true);
 drop policy if exists events_insert on public.events;
 create policy events_insert on public.events for insert to authenticated
-  with check (author_id = auth.uid() and (
+  with check (author_id = (select auth.uid()) and (
     public.can_write_patent(patent_id)
     or (public.perm('comment') and kind in ('feedback', 'advisor', 'note'))));
 drop policy if exists events_update on public.events;
 create policy events_update on public.events for update to authenticated
-  using (public.perm('edit_all') or author_id = auth.uid())
-  with check (public.perm('edit_all') or author_id = auth.uid());
+  using (public.perm('edit_all') or (author_id = (select auth.uid())
+    and (public.can_write_patent(patent_id) or public.perm('comment'))))
+  with check (public.perm('edit_all') or (author_id = (select auth.uid())
+    and (public.can_write_patent(patent_id) or (public.perm('comment') and kind in ('feedback', 'advisor', 'note')))));
 drop policy if exists events_delete on public.events;
 create policy events_delete on public.events for delete to authenticated
-  using (public.perm('edit_all') or (author_id = auth.uid()
+  using (public.perm('edit_all') or (author_id = (select auth.uid())
     and (public.can_write_patent(patent_id) or public.perm('comment'))));
 
--- files：同上（「可审核」的人可上传批注文件）
+-- files：同上（「可审核」的人可上传批注文件；允许本人修改文件备注）
 drop policy if exists files_select on public.files;
 create policy files_select on public.files for select to authenticated using (true);
 drop policy if exists files_insert on public.files;
 create policy files_insert on public.files for insert to authenticated
-  with check (uploaded_by = auth.uid() and (public.can_write_patent(patent_id) or public.perm('comment')));
+  with check (uploaded_by = (select auth.uid()) and (public.can_write_patent(patent_id) or public.perm('comment')));
+drop policy if exists files_update on public.files;
+create policy files_update on public.files for update to authenticated
+  using (public.perm('edit_all') or (uploaded_by = (select auth.uid())
+    and (public.can_write_patent(patent_id) or public.perm('comment'))))
+  with check (public.perm('edit_all') or (uploaded_by = (select auth.uid())
+    and (public.can_write_patent(patent_id) or public.perm('comment'))));
 drop policy if exists files_delete on public.files;
 create policy files_delete on public.files for delete to authenticated
-  using (public.perm('edit_all') or (uploaded_by = auth.uid()
+  using (public.perm('edit_all') or (uploaded_by = (select auth.uid())
     and (public.can_write_patent(patent_id) or public.perm('comment'))));
 
 -- notice_marks：所有人可读（用来显示撰写人是否已读 / 已回复），每人只能写自己的
@@ -373,13 +445,13 @@ drop policy if exists notice_marks_read on public.notice_marks;
 create policy notice_marks_read on public.notice_marks for select to authenticated using (true);
 drop policy if exists notice_marks_insert on public.notice_marks;
 create policy notice_marks_insert on public.notice_marks for insert to authenticated
-  with check (user_id = auth.uid());
+  with check (user_id = (select auth.uid()));
 drop policy if exists notice_marks_update on public.notice_marks;
 create policy notice_marks_update on public.notice_marks for update to authenticated
-  using (user_id = auth.uid()) with check (user_id = auth.uid());
+  using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
 drop policy if exists notice_marks_delete on public.notice_marks;
 create policy notice_marks_delete on public.notice_marks for delete to authenticated
-  using (user_id = auth.uid());
+  using (user_id = (select auth.uid()));
 
 -- 把若干条目标记为「已查看」（用服务器时间，避免各人电脑时钟不准）
 create or replace function public.mark_seen(pids uuid[])
@@ -408,7 +480,26 @@ create policy "writer upload patent files" on storage.objects for insert to auth
 drop policy if exists "owner delete patent files" on storage.objects;
 drop policy if exists "writer delete patent files" on storage.objects;
 create policy "writer delete patent files" on storage.objects for delete to authenticated
-  using (bucket_id = 'patent-files' and (public.can_write_patent_path(name) or owner_id = auth.uid()::text));
+  using (bucket_id = 'patent-files' and (
+    public.perm('edit_all')
+    or owner_id = (select auth.uid())::text
+    or (public.can_write_patent_path(name)
+        and not exists (select 1 from public.files f
+                        where f.storage_path = name
+                          and f.uploaded_by is distinct from (select auth.uid())))
+  ));
+
+-- ---------- 10b. 管理员重置密码后强制踢出旧会话（仅 service_role 可调） ----------
+create or replace function public.revoke_user_sessions(target uuid)
+returns void
+language plpgsql security definer set search_path = public, auth
+as $$
+begin
+  delete from auth.sessions where user_id = target;
+end;
+$$;
+revoke execute on function public.revoke_user_sessions(uuid) from public, anon, authenticated;
+grant execute on function public.revoke_user_sessions(uuid) to service_role;
 
 -- ---------- 10. 删除成员（本人或管理者；名下条目可转交他人或一并删除） ----------
 create or replace function public.delete_member(target uuid, transfer_to uuid default null)

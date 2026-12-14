@@ -60,6 +60,31 @@ async function call(path: string, init: RequestInit = {}) {
 
 const norm = (s: unknown) => String(s ?? '').trim().toLowerCase();
 const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// 轻量单实例滑动窗口限流（防止公开接口被无限制枚举 / 爆破）
+const rateHits = new Map<string, number[]>();
+function rateLimit(req: Request, bucket: string, max: number, windowMs = 60_000) {
+  const ip = req.headers.get('x-forwarded-for')?.split(',')[0].trim() || req.headers.get('cf-connecting-ip') || 'unknown';
+  const key = `${bucket}:${ip}`;
+  const now = Date.now();
+  const list = (rateHits.get(key) ?? []).filter((t) => now - t < windowMs);
+  if (list.length >= max) throw new Fail('请求过于频繁，请稍后再试', 429);
+  list.push(now);
+  rateHits.set(key, list);
+  if (rateHits.size > 500) {
+    for (const [k, v] of rateHits) if (!v.length || now - v[v.length - 1] >= windowMs) rateHits.delete(k);
+  }
+}
+
+function safeEqual(a: string, b: string) {
+  const ab = new TextEncoder().encode(a);
+  const bb = new TextEncoder().encode(b);
+  let diff = ab.length ^ bb.length;
+  const len = Math.max(ab.length, bb.length);
+  for (let i = 0; i < len; i++) diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
+  return diff === 0;
+}
 
 type Roster = { id: string; name: string; aliases: string[]; role: string; user_id: string | null };
 
@@ -118,6 +143,7 @@ async function handle(req: Request, body: any) {
   }
 
   if (action === 'check') {
+    rateLimit(req, 'check', 20);
     const hits = await findRoster(body.name);
     if (!hits.length) return { status: 'not_found' };
     if (hits.length > 1) return { status: 'ambiguous' };
@@ -125,6 +151,7 @@ async function handle(req: Request, body: any) {
   }
 
   if (action === 'resolve') {
+    rateLimit(req, 'resolve', 20);
     const login = String(body.login ?? '').trim();
     const hits = await findRoster(login);
     if (hits.length === 1 && hits[0].user_id) {
@@ -135,11 +162,12 @@ async function handle(req: Request, body: any) {
   }
 
   if (action === 'register') {
+    rateLimit(req, 'register', 10);
     const username = norm(body.username);
     checkUsername(username);
     checkPassword(body.password);
     const code = await registerCode();
-    if (code && String(body.code ?? '').trim() !== code) throw new Fail('注册码不正确');
+    if (code && !safeEqual(String(body.code ?? '').trim(), code)) throw new Fail('注册码不正确');
     const hits = await findRoster(body.name);
     if (!hits.length) throw new Fail('名单中没有这个姓名，请联系管理员添加');
     if (hits.length > 1) throw new Fail('这个姓名匹配到多条名单记录，请联系管理员');
@@ -153,11 +181,17 @@ async function handle(req: Request, body: any) {
 
     if (action === 'reset') {
       checkPassword(body.password);
-      if (!body.user_id) throw new Fail('缺少 user_id');
-      await call(`/auth/v1/admin/users/${body.user_id}`, {
+      const uid = String(body.user_id ?? '');
+      if (!UUID_RE.test(uid)) throw new Fail('无效的 user_id');
+      await call(`/auth/v1/admin/users/${uid}`, {
         method: 'PUT',
         body: JSON.stringify({ password: body.password }),
       });
+      // 重置密码后尽量踢出该账号已有会话（旧数据库未运行新版 schema.sql 时安全忽略）
+      await call('/rest/v1/rpc/revoke_user_sessions', {
+        method: 'POST',
+        body: JSON.stringify({ target: uid }),
+      }).catch(() => {});
       return { ok: true };
     }
 
@@ -167,12 +201,16 @@ async function handle(req: Request, body: any) {
     checkUsername(username);
     checkPassword(body.password);
     const role = String(body.role ?? 'student');
+    const validRoles = await call(`/rest/v1/roles?select=key&key=eq.${encodeURIComponent(role)}`);
+    if (!Array.isArray(validRoles) || !validRoles.length) throw new Fail('角色不存在');
     const aliases: string[] = Array.isArray(body.aliases) ? body.aliases.map((a: unknown) => String(a).trim()).filter(Boolean) : [];
 
     let hits = await findRoster(name);
     if (hits.length > 1) throw new Fail('这个姓名匹配到多条名单记录，请先在名单里处理');
     let entry = hits[0];
     if (entry?.user_id) throw new Fail('这个姓名已经有账号了');
+    let createdRosterId: string | null = null;
+    const prevRole = entry?.role;
     if (!entry) {
       const rows = await call('/rest/v1/roster', {
         method: 'POST',
@@ -180,10 +218,18 @@ async function handle(req: Request, body: any) {
         body: JSON.stringify({ name, aliases, role }),
       });
       entry = rows[0];
+      createdRosterId = entry.id;
     } else if (entry.role !== role) {
       await call(`/rest/v1/roster?id=eq.${entry.id}`, { method: 'PATCH', body: JSON.stringify({ role }) });
     }
-    await createUser(username, body.password, entry.name, entry.id);
+    try {
+      await createUser(username, body.password, entry.name, entry.id);
+    } catch (e) {
+      // 建号失败时回滚刚刚新增或修改的名单记录
+      if (createdRosterId) await call(`/rest/v1/roster?id=eq.${createdRosterId}`, { method: 'DELETE' }).catch(() => {});
+      else if (prevRole && prevRole !== role) await call(`/rest/v1/roster?id=eq.${entry.id}`, { method: 'PATCH', body: JSON.stringify({ role: prevRole }) }).catch(() => {});
+      throw e;
+    }
     return { ok: true, username };
   }
 

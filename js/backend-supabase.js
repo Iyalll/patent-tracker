@@ -127,7 +127,7 @@ export function createSupabaseBackend(cfg) {
   }
 
   // Edge Function「account」：注册 / 管理员建号 / 重置密码 / 姓名登录
-  async function fn(action, body = {}, withAuth = false) {
+  async function fn(action, body = {}, withAuth = false, retry = true) {
     const headers = { apikey: KEY, 'Content-Type': 'application/json' };
     if (withAuth) headers.Authorization = 'Bearer ' + (await token());
     let r;
@@ -135,6 +135,10 @@ export function createSupabaseBackend(cfg) {
       r = await fetch(`${base}/functions/v1/account`, { method: 'POST', headers, body: JSON.stringify({ action, ...body }) });
     } catch {
       throw new Error('无法连接账号服务（Edge Function account），请检查网络或联系管理员部署');
+    }
+    if (r.status === 401 && withAuth && retry) {
+      await refresh();
+      return fn(action, body, withAuth, false);
     }
     const d = await parse(r);
     if (!r.ok) {
@@ -250,27 +254,68 @@ export function createSupabaseBackend(cfg) {
     },
 
     async deletePatent(id, files = []) {
-      await removeObjects(files.map((f) => f.storage_path));
       one(await rest(`patents?id=eq.${id}`, { method: 'DELETE' }), '删除');
+      try { await removeObjects(files.map((f) => f.storage_path)); } catch { /* 记录已删，忽略存储清理失败 */ }
     },
 
     async addEvent(data) {
       return one(await rest('events', { method: 'POST', body: JSON.stringify(data) }), '添加记录');
     },
 
+    async updateEvent(id, patch) {
+      return one(await rest(`events?id=eq.${id}`, { method: 'PATCH', body: JSON.stringify(patch) }), '修改记录');
+    },
+
     async deleteEvent(id) {
       one(await rest(`events?id=eq.${id}`, { method: 'DELETE' }), '删除记录');
     },
 
-    async uploadFile(patentId, file, note = '') {
+    async updateFile(id, patch) {
+      return one(await rest(`files?id=eq.${id}`, { method: 'PATCH', body: JSON.stringify(patch) }), '修改文件备注');
+    },
+
+    async uploadFile(patentId, file, note = '', onProgress = null) {
       const m = /\.([A-Za-z0-9]{1,10})$/.exec(file.name);
       const ext = m ? '.' + m[1].toLowerCase() : '';
       const path = `${patentId}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`;
-      await req(`${base}/storage/v1/object/${BUCKET}/${encPath(path)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': file.type || 'application/octet-stream', 'x-upsert': 'false', 'cache-control': '3600' },
-        body: file,
-      });
+      const uploadUrl = `${base}/storage/v1/object/${BUCKET}/${encPath(path)}`;
+      const sendXhr = async (retry = true) => {
+        const t = await token();
+        return new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', uploadUrl);
+          xhr.setRequestHeader('apikey', KEY);
+          xhr.setRequestHeader('Authorization', 'Bearer ' + t);
+          xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+          xhr.setRequestHeader('x-upsert', 'false');
+          xhr.setRequestHeader('cache-control', '3600');
+          if (onProgress && xhr.upload) {
+            xhr.upload.onprogress = (ev) => {
+              if (ev.lengthComputable) onProgress(Math.round((ev.loaded / ev.total) * 100));
+            };
+          }
+          xhr.onerror = () => reject(new Error('无法连接到服务器，请检查网络'));
+          xhr.onload = async () => {
+            if (xhr.status === 401 && retry) {
+              try { await refresh(); resolve(await sendXhr(false)); } catch (e) { reject(e); }
+              return;
+            }
+            if (xhr.status >= 200 && xhr.status < 300) { resolve(); return; }
+            let d = null;
+            try { d = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { d = xhr.responseText; }
+            reject(new Error(pickMsg(d, xhr.status)));
+          };
+          xhr.send(file);
+        });
+      };
+      if (onProgress) await sendXhr();
+      else {
+        await req(uploadUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': file.type || 'application/octet-stream', 'x-upsert': 'false', 'cache-control': '3600' },
+          body: file,
+        });
+      }
       try {
         return one(
           await rest('files', {
@@ -300,12 +345,21 @@ export function createSupabaseBackend(cfg) {
       return url;
     },
 
-    // 预览用：直接以登录身份下载文件内容
-    async fileBlob(f) {
+    // 预览用：直接以登录身份下载文件内容（带 401 自动续期重试）
+    async fileBlob(f, retry = true) {
       const t = await token();
-      const r = await fetch(`${base}/storage/v1/object/authenticated/${BUCKET}/${encPath(f.storage_path)}`, {
-        headers: { apikey: KEY, Authorization: 'Bearer ' + t },
-      });
+      let r;
+      try {
+        r = await fetch(`${base}/storage/v1/object/authenticated/${BUCKET}/${encPath(f.storage_path)}`, {
+          headers: { apikey: KEY, Authorization: 'Bearer ' + t },
+        });
+      } catch {
+        throw new Error('无法连接到服务器，请检查网络');
+      }
+      if (r.status === 401 && retry) {
+        await refresh();
+        return this.fileBlob(f, false);
+      }
       if (!r.ok) throw new Error(`文件读取失败（${r.status}）`);
       return r.blob();
     },

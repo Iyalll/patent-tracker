@@ -3,7 +3,8 @@ import {
   esc, fmtDate, fmtShort, today, relTime, fmtSize, avatar, avatarColor, icon,
   toast, openModal, confirmDialog, busy,
 } from './ui.js';
-import { buildPreview, previewKind, typeLabel } from './preview.js';
+import { buildPreview, previewKind, typeLabel, invalidatePreview, clearPreviewCache } from './preview.js';
+import { mountNetCanvases } from './bg-net.js';
 
 const cfg = window.APP_CONFIG;
 const STAGES = cfg.STAGES;
@@ -16,6 +17,7 @@ const EVENT_KINDS = {
   note:     { label: '备注',           verb: '添加了备注',         cls: 'ev-note',     stage: '' },
 };
 const COMMENT_KINDS = ['feedback', 'advisor', 'note'];
+const SUBMITTED_STAGES = new Set(['交专利中心审核', '返回修改']);
 const PERMS = [
   ['can_own', '可撰写', '新建 / 修改 / 删除自己名下的条目，上报进度、上传文件'],
   ['can_comment', '可审核', '对所有人的条目提出意见、批注、备注，上传批注文件；不能改别人的条目'],
@@ -23,40 +25,84 @@ const PERMS = [
   ['can_manage', '可管理', '管理账号（直接建号、重置密码）、人员名单、角色和注册设置'],
 ];
 const PREVIEW_AUTO_MB = 8;
-const lsNum = (k, d) => { const v = parseFloat(localStorage.getItem(k)); return Number.isFinite(v) ? v : d; };
+const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
+const lsNum = (k, d, min, max) => {
+  const v = parseFloat(localStorage.getItem(k));
+  return Number.isFinite(v) ? clamp(v, min, max) : d;
+};
 
 const S = { me: null, roles: [], profiles: [], roster: [], settings: [], patents: [], events: [], files: [], marks: [], loaded: false };
-const UI = { expanded: new Set(), moreComments: false, cmPendingOnly: false, preview: {}, pvForce: new Set(), loginTab: 'login', regInfo: null, booted: false,
-  zoom: lsNum('pt_pv_zoom', 1), pvHeight: lsNum('pt_pv_height', 560) };
+const IDX = {
+  roles: new Map(), profiles: new Map(), patents: new Map(),
+  eventsByPatent: new Map(), filesByPatent: new Map(), patentsByOwner: new Map(), marks: new Map(),
+};
+const UI = {
+  expanded: new Set(), moreComments: false, cmPendingOnly: false, homeTab: null,
+  preview: {}, pvForce: new Set(), loginTab: 'login', regInfo: null, booted: false,
+  zoom: lsNum('pt_pv_zoom', 1, 0.5, 2),
+  pvHeight: lsNum('pt_pv_height', 560, 260, 900),
+  widePv: localStorage.getItem('pt_pv_wide') === '1',
+  lastLoadAt: 0,
+};
+
 // 视为「已完成」的阶段：config.js 里 STAGES 带 done: true 的项；都没标时默认这两个
 const DONE_STAGES = STAGES.some((s) => s.done) ? STAGES.filter((s) => s.done).map((s) => s.name) : ['已提交受理', '已授权/登记'];
 const isDone = (p) => DONE_STAGES.includes(p.stage);
 const root = document.getElementById('app');
 document.title = cfg.APP_NAME;
+mountNetCanvases(document);
 
-// ======================= 数据与权限 =======================
-const profile = (id) => S.profiles.find((p) => p.id === id);
-const patent = (id) => S.patents.find((p) => p.id === id);
-const eventsOf = (pid) => S.events.filter((e) => e.patent_id === pid);
-const filesOf = (pid) => S.files.filter((f) => f.patent_id === pid);
+// ======================= 数据索引与权限 =======================
+function rebuildIndex() {
+  IDX.roles.clear(); S.roles.forEach((r) => IDX.roles.set(r.key, r));
+  IDX.profiles.clear(); S.profiles.forEach((p) => IDX.profiles.set(p.id, p));
+  IDX.patents.clear(); IDX.patentsByOwner.clear();
+  for (const p of S.patents) {
+    IDX.patents.set(p.id, p);
+    let arr = IDX.patentsByOwner.get(p.owner_id);
+    if (!arr) { arr = []; IDX.patentsByOwner.set(p.owner_id, arr); }
+    arr.push(p);
+  }
+  IDX.eventsByPatent.clear();
+  for (const e of S.events) {
+    let arr = IDX.eventsByPatent.get(e.patent_id);
+    if (!arr) { arr = []; IDX.eventsByPatent.set(e.patent_id, arr); }
+    arr.push(e);
+  }
+  IDX.filesByPatent.clear();
+  for (const f of S.files) {
+    let arr = IDX.filesByPatent.get(f.patent_id);
+    if (!arr) { arr = []; IDX.filesByPatent.set(f.patent_id, arr); }
+    arr.push(f);
+  }
+  IDX.marks.clear();
+  for (const m of S.marks) IDX.marks.set(`${m.user_id}:${m.patent_id}`, m.seen_at);
+}
+
+const profile = (id) => IDX.profiles.get(id);
+const patent = (id) => IDX.patents.get(id);
+const eventsOf = (pid) => IDX.eventsByPatent.get(pid) || [];
+const filesOf = (pid) => IDX.filesByPatent.get(pid) || [];
 const lastEvent = (pid, kind) => eventsOf(pid).find((e) => e.kind === kind);       // events 已按时间倒序
 const firstEvent = (pid, kind) => { const l = eventsOf(pid).filter((e) => e.kind === kind); return l[l.length - 1]; };
-const patentsOf = (uid) => S.patents.filter((p) => p.owner_id === uid);
-const roleOf = (p) => S.roles.find((r) => r.key === p?.role) || { label: p?.role || '—' };
+const patentsOf = (uid) => IDX.patentsByOwner.get(uid) || [];
+const roleOf = (p) => IDX.roles.get(p?.role) || { label: p?.role || '—' };
 const can = (flag) => !!roleOf(S.me)['can_' + flag];
 const canEdit = (p) => can('edit_all') || (can('own') && p.owner_id === S.me?.id);
 const canAddEvent = (p) => canEdit(p) || can('comment');
 const kindsFor = (p) => (canEdit(p) ? Object.keys(EVENT_KINDS) : COMMENT_KINDS);
 const canDelEvent = (e, p) => can('edit_all') || (e.author_id === S.me?.id && canAddEvent(p));
+const canEditEvent = (e, p) => canDelEvent(e, p);
 const canUpload = (p) => canEdit(p) || can('comment');
 const canDelFile = (f, p) => can('edit_all') || (f.uploaded_by === S.me?.id && canUpload(p));
 const canCreate = () => can('own') || can('edit_all');
 const canDelMember = (m) => can('manage') || m.id === S.me?.id;
 const boardMembers = () => S.profiles.filter((p) => p.show_on_board);
 const stageOf = (name) => STAGES.find((s) => s.name === name) || { name, color: '#868e96', bg: '#f1f3f5' };
-const avg = (arr) => (arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0);
+const stageRank = (name) => { const i = STAGES.findIndex((s) => s.name === name); return i >= 0 ? i : 999; };
 const setting = (key) => S.settings.find((s) => s.key === key)?.value ?? '';
 const parseAliases = (s) => String(s || '').split(/[,，、;；\s]+/).map((x) => x.trim()).filter(Boolean);
+const isSubmitted = (p) => !!lastEvent(p.id, 'submit') || SUBMITTED_STAGES.has(p.stage) || isDone(p);
 
 const ts = (x) => (x ? Date.parse(x) || 0 : 0);
 const maxTs = (...xs) => Math.max(0, ...xs.map(ts));
@@ -66,17 +112,34 @@ const isWriterOnly = () => can('own') && !can('comment') && !can('manage') && !c
 const who = (p, fallback = '已删除成员') =>
   `<span class="who" style="--c:${avatarColor(p?.id || '')}" title="${esc(roleOf(p).label || '')}">${esc(p?.name || fallback)}</span>`;
 
+// 截止日期状态（仅对未完成条目提示临期 / 逾期）
+function dueInfo(p) {
+  if (!p?.due_date || isDone(p)) return null;
+  const due = new Date(`${String(p.due_date).slice(0, 10)}T00:00:00`);
+  const now = new Date(`${today()}T00:00:00`);
+  if (Number.isNaN(due.getTime())) return null;
+  const diff = Math.round((due - now) / 86400000);
+  if (diff < 0) return { kind: 'overdue', cls: 'due-overdue', diff, text: `逾期 ${-diff} 天` };
+  if (diff === 0) return { kind: 'soon', cls: 'due-soon', diff, text: '今日截止' };
+  if (diff <= 7) return { kind: 'soon', cls: 'due-soon', diff, text: `${diff} 天后截止` };
+  return { kind: 'normal', cls: '', diff, text: fmtDate(p.due_date) };
+}
+const dueAlertBadge = (p) => {
+  const d = dueInfo(p);
+  if (!d || d.kind === 'normal') return '';
+  return `<span class="due-badge ${d.cls}" title="截止日期 ${fmtDate(p.due_date)}">${icon.clock}${d.text}</span>`;
+};
+
 // 别人（老师 / 专利中心 / 管理员）对这篇条目的意见
 const isReviewComment = (e, p = patent(e.patent_id)) => p && COMMENT_KINDS.includes(e.kind) && e.author_id && e.author_id !== p.owner_id;
-// 撰写人还没处理的新意见：意见晚于条目最后一次修改
-// 某人对某条目「最后处理时间」：手动标记已读 / 自己加的记录 / 自己传的文件；撰写人再加上修改条目的时间
-const markOf = (uid, pid) => S.marks.find((m) => m.user_id === uid && m.patent_id === pid)?.seen_at;
+// 某人对某条目「最后处理时间」：手动标记已读 / 自己加的记录 / 自己传的文件
+// 注意：不再使用 p.updated_at，避免管理员提意见顺手改阶段或学生微调进度时误清未读意见
+const markOf = (uid, pid) => IDX.marks.get(`${uid}:${pid}`);
 function handledAt(p, uid) {
   return maxTs(
     markOf(uid, p.id),
     ...eventsOf(p.id).filter((e) => e.author_id === uid).map((e) => e.created_at),
     ...filesOf(p.id).filter((f) => f.uploaded_by === uid).map((f) => f.created_at),
-    uid === p.owner_id ? p.updated_at : null,
   );
 }
 // 撰写人还没回复 / 没点「知道了」的意见
@@ -96,7 +159,6 @@ function pendingBadge(p) {
 const doneBadge = (p) => (isDone(p) ? `<span class="badge-done">${icon.check}已完成</span>` : '');
 
 // ---- 审核人通知：撰写人在「我上次处理之后」新增的记录和文件 ----
-// 处理 = 手动忽略，或我在这篇条目里留了意见 / 传了文件
 function noticeBase(p) {
   return Math.max(handledAt(p, S.me.id), ts(S.me.created_at));
 }
@@ -123,7 +185,7 @@ function noticeSummary(items) {
   return Object.entries(parts).map(([k, n]) => (n > 1 ? `${k} ×${n}` : k)).join('、');
 }
 const noticeBadge = (p) => (noticeItems(p).length ? `<span class="badge-notice" title="撰写人有新的提交或文件">新动态</span>` : '');
-function noticeList(list, compact = false) {
+function noticeList(list) {
   if (!list.length) return `<div class="empty small">没有待查看的新动态</div>`;
   return list.map(({ p, items }) => `<div class="nt-item">
       <a class="nt-main" href="#/patent/${p.id}">
@@ -131,7 +193,7 @@ function noticeList(list, compact = false) {
         <span class="nt-sum"><span class="badge-notice">${items.length} 条新动态</span>${esc(noticeSummary(items))} · ${relTime(items[0].at)}</span>
       </a>
       <button class="btn sm ghost" data-action="dismiss" data-id="${p.id}" title="标为已处理，不再提醒">忽略</button>
-    </div>`).join('') + (compact ? '' : '');
+    </div>`).join('');
 }
 
 const pill = (stage, cls = '') => {
@@ -144,20 +206,46 @@ const bar = (v, cls = '') => `<span class="bar ${cls} ${v >= 100 ? 'done' : ''}"
 async function reload() {
   const d = await api.loadAll();
   Object.assign(S, d);
-  S.me = S.profiles.find((p) => p.id === api.getSession()?.userId) || null;
+  rebuildIndex();
+  S.me = profile(api.getSession()?.userId) || null;
   S.loaded = true;
+  UI.lastLoadAt = Date.now();
 }
 
-async function run(fn, okMsg, refreshOnError = false) {
+function updateTopbarNotices() {
+  const wrap = root.querySelector('.bell-wrap');
+  if (!wrap) return;
+  const notices = myNotices();
+  const btn = wrap.querySelector('.bell');
+  btn.classList.toggle('has', notices.length > 0);
+  btn.innerHTML = `${icon.bell}${notices.length ? `<span class="bell-n">${notices.length}</span>` : ''}`;
+  const head = wrap.querySelector('.bell-head');
+  if (head) head.innerHTML = `<b>待查看的新动态</b>${notices.length ? '<button class="link-btn" data-action="dismiss-all">全部忽略</button>' : ''}`;
+  const list = wrap.querySelector('.bell-list');
+  if (list) {
+    list.innerHTML = noticeList(notices.slice(0, 12))
+      + (notices.length > 12 ? `<div class="bell-more">还有 ${notices.length - 12} 条未展开，<a href="#/" class="link-btn" style="padding:0">去总览查看全部</a></div>` : '');
+  }
+}
+
+async function run(fn, okMsg, opts = {}) {
+  const { refreshOnError = false, softDetail = null } = typeof opts === 'boolean' ? { refreshOnError: opts } : opts;
   try {
     await fn();
     await reload();
-    render();
+    if (softDetail && refreshDetailSoft(softDetail)) updateTopbarNotices();
+    else render();
     if (okMsg) toast(okMsg, 'ok');
     return true;
   } catch (e) {
     handleErr(e);
-    if (refreshOnError && e?.code !== 'AUTH') { try { await reload(); render(); } catch { /* ignore */ } }
+    if (refreshOnError && e?.code !== 'AUTH') {
+      try {
+        await reload();
+        if (softDetail && refreshDetailSoft(softDetail)) updateTopbarNotices();
+        else render();
+      } catch { /* ignore */ }
+    }
     return false;
   }
 }
@@ -166,6 +254,7 @@ function handleErr(e) {
   console.error(e);
   if (e?.code === 'AUTH') {
     S.loaded = false;
+    clearPreviewCache();
     toast(e.message || '请重新登录', 'error');
     renderLogin();
     return;
@@ -210,21 +299,21 @@ async function render() {
     location.replace('#/all');
     return;
   }
+  const notices = myNotices();
   let view;
   if (r.name === 'member' && profile(r.id)) view = viewMember(profile(r.id));
   else if (r.name === 'patent' && patent(r.id)) view = viewPatent(patent(r.id));
   else if (r.name === 'all') view = viewAll();
   else if ((r.name === 'admin' || r.name === 'team') && can('manage')) view = viewAdmin(r.id);
-  else view = viewHome();
+  else view = viewHome(notices);
 
   const mine = r.name === 'member' && r.id === S.me.id;
   const active = (name) => (name === 'mine' ? mine
     : r.name === name || (name === 'home' && !mine && ['member', 'patent'].includes(r.name)) || (name === 'admin' && r.name === 'team'));
-  const notices = myNotices();
   const nav = (name, label, href) => `<a href="${href}" class="${active(name) ? 'active' : ''}">${label}</a>`;
 
   root.innerHTML = `
-    <header class="topbar"><div class="wrap topbar-in">
+    <header class="topbar ${window.scrollY > 6 ? 'scrolled' : ''}"><div class="wrap topbar-in">
       <a class="brand" href="#/"><span class="brand-mark"></span><span class="brand-text">${esc(cfg.APP_NAME)}</span></a>
       <nav class="nav">
         ${can('own') ? nav('mine', '我的条目', `#/member/${S.me.id}`) : ''}
@@ -233,12 +322,13 @@ async function render() {
         ${can('manage') ? nav('admin', '管理', '#/admin') : ''}
       </nav>
       <div class="spacer"></div>
-      ${api.mode === 'demo' ? '<span class="demo-badge" title="未配置 Supabase，数据只保存在当前浏览器">演示模式</span>' : ''}
+      ${api.mode === 'demo' ? '<span class="demo-badge" title="演示模式，数据只保存在当前浏览器">演示模式</span>' : ''}
+      <button class="icon-btn" data-action="refresh" title="刷新最新数据" aria-label="刷新">${icon.refresh}</button>
       ${can('comment') ? `<div class="bell-wrap">
-        <button class="bell ${notices.length ? 'has' : ''}" data-action="bell" title="待查看的新动态">${icon.bell}${notices.length ? `<span class="bell-n">${notices.length}</span>` : ''}</button>
+        <button class="bell ${notices.length ? 'has' : ''}" data-action="bell" title="待查看的新动态" aria-label="待查看的新动态">${icon.bell}${notices.length ? `<span class="bell-n">${notices.length}</span>` : ''}</button>
         <div class="bell-menu" hidden>
           <div class="bell-head"><b>待查看的新动态</b>${notices.length ? '<button class="link-btn" data-action="dismiss-all">全部忽略</button>' : ''}</div>
-          <div class="bell-list">${noticeList(notices.slice(0, 12))}</div>
+          <div class="bell-list">${noticeList(notices.slice(0, 12))}${notices.length > 12 ? `<div class="bell-more">还有 ${notices.length - 12} 条未展开，<a href="#/" class="link-btn" style="padding:0">去总览查看全部</a></div>` : ''}</div>
         </div>
       </div>` : ''}
       <div class="user-menu">
@@ -258,6 +348,24 @@ async function render() {
 }
 
 window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
+window.addEventListener('scroll', () => {
+  root.querySelector('.topbar')?.classList.toggle('scrolled', window.scrollY > 6);
+}, { passive: true });
+
+// 切回标签页超过 60 秒自动静默同步，不打断正在输入的表单或阅读位置
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden || !api.getSession() || !S.loaded) return;
+  if (Date.now() - UI.lastLoadAt < 60_000) return;
+  if (document.querySelector('.overlay')) return;
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
+  try {
+    await reload();
+    const r = parseRoute();
+    if (r.name === 'patent' && patent(r.id) && refreshDetailSoft(r.id)) updateTopbarNotices();
+    else render();
+  } catch { /* 静默忽略后台刷新失败 */ }
+});
 
 // ======================= 登录 / 注册 =======================
 function renderLogin() {
@@ -265,10 +373,11 @@ function renderLogin() {
   const reg = UI.loginTab === 'register';
   const info = UI.regInfo;
   root.innerHTML = `
-    <div class="login-screen">
+    <div class="login-screen band-navy">
+      <canvas class="net-canvas" data-net data-theme="dark" data-density="0.7" aria-hidden="true"></canvas>
       <div class="login-card">
         <div class="brand lg"><span class="brand-mark"></span>${esc(cfg.APP_NAME)}</div>
-        <p class="muted small">仅限团队成员使用</p>
+        <p class="muted small">仅限团队成员使用 · 专利与软著协作追踪</p>
         <div class="seg">
           <button class="${reg ? '' : 'on'}" data-action="login-tab" data-tab="login">登录</button>
           <button class="${reg ? 'on' : ''}" data-action="login-tab" data-tab="register">注册账号</button>
@@ -294,12 +403,12 @@ function renderLogin() {
         ${demo ? `<div class="demo-hint">演示模式 · 账号 <code>zhangsan</code>（管理员）/ <code>lisi</code>（学生）/ <code>chen</code>（老师），密码 <code>123456</code>；名单中「赵六」尚未注册，可用来试注册</div>` : ''}
       </div>
     </div>`;
+  mountNetCanvases(root);
 }
 
 async function loadRegInfo() {
   try { UI.regInfo = await api.registrationInfo(); } catch (e) { UI.regInfo = { error: e.message }; }
   if (UI.loginTab !== 'register' || api.getSession()) return;
-  // 重新渲染但保留用户已经输入的内容
   const form = root.querySelector('[data-form=register]');
   const values = form ? Object.fromEntries(new FormData(form)) : {};
   const hint = root.querySelector('[data-name-hint]');
@@ -313,51 +422,71 @@ async function loadRegInfo() {
 }
 
 // ======================= 总览 =======================
-function viewHome() {
+function viewHome(notices) {
   const ps = S.patents;
-  const submitted = ps.filter((p) => lastEvent(p.id, 'submit')).length;
+  const submitted = ps.filter(isSubmitted).length;
   const toFix = ps.filter((p) => p.stage === '返回修改').length;
   const pending = ps.filter((p) => newComments(p).length).length;
-
   const done = ps.filter(isDone).length;
-  const stats = [
+  const dueAlerts = ps.filter((p) => { const d = dueInfo(p); return d && d.kind !== 'normal'; }).length;
+
+  const statItems = [
     ['条目总数', ps.length, '', 'reset'],
     ['已交专利中心', submitted, '', 'submitted'],
     ['已完成', done, done ? 'good' : '', 'done'],
     ['返回修改', toFix, toFix ? 'warn' : '', 'fix'],
     ['意见待回复', pending, pending ? 'warn' : '', 'pending'],
-  ].map(([k, v, c, f]) => `<a class="stat ${c}" href="#/all/${f}" title="查看${k}的条目"><div class="stat-v">${v}</div><div class="stat-k">${k}${icon.chevron}</div></a>`).join('');
+  ];
+  if (dueAlerts > 0) statItems.push(['临期 / 逾期', dueAlerts, 'due-alert', 'due']);
+  const stats = statItems.map(([k, v, c, f]) =>
+    `<a class="stat ${c}" href="#/all/${f}" title="查看${k}的条目"><div class="stat-v">${v}</div><div class="stat-k">${k}${icon.chevron}</div></a>`).join('');
 
-  // 专利中心 / 老师意见
+  // 合并「待查看的新动态」与「专利中心 / 老师意见」为紧凑标签卡片，缩短首页首屏高度
   const allComments = S.events.filter((e) => isReviewComment(e))
     .sort((a, b) => ts(b.created_at) - ts(a.created_at));
   const nPendingC = allComments.filter((e) => commentPending(e, patent(e.patent_id))).length;
   const comments = UI.cmPendingOnly ? allComments.filter((e) => commentPending(e, patent(e.patent_id))) : allComments;
   const shown = comments.slice(0, UI.moreComments ? 20 : 4);
-  const commentBox = `<section class="card cm-box">
-    <div class="cm-head"><h2 class="sec-title in-card">专利中心 / 老师意见 <span class="count">${allComments.length}</span></h2>
-      <div class="seg mini">
-        <button class="${UI.cmPendingOnly ? '' : 'on'}" data-action="cm-filter" data-v="all">全部</button>
-        <button class="${UI.cmPendingOnly ? 'on' : ''}" data-action="cm-filter" data-v="pending">待回复 ${nPendingC}</button>
-      </div></div>
-    ${shown.map((e) => {
-      const p = patent(e.patent_id);
-      const k = EVENT_KINDS[e.kind];
-      const pend = commentPending(e, p);
-      const mineP = p.owner_id === S.me.id;
-      const status = pend
-        ? (mineP ? '<span class="badge-new">未读</span>' : '<span class="badge-wait">待回复</span>')
-        : (eventsOf(p.id).some((x) => x.author_id === p.owner_id && ts(x.created_at) > ts(e.created_at))
-          || filesOf(p.id).some((f) => f.uploaded_by === p.owner_id && ts(f.created_at) > ts(e.created_at))
-          ? '<span class="badge-ok">已回复</span>' : '<span class="badge-ok">已读</span>');
-      return `<a class="cm-row ${pend ? '' : 'handled'}" href="#/patent/${p.id}">
-        <span class="cm-date">${fmtShort(e.happened_on)}</span>
-        <span class="ev-dot ${k.cls}"></span>
-        <span class="cm-text">${who(profile(e.author_id))} 对 ${who(profile(p.owner_id))}《${esc(p.title)}》${k.verb}${e.content ? '：' : ''}<span class="muted">${esc(e.content)}</span></span>
-        ${status}
-      </a>`;
-    }).join('') || `<div class="empty small">${UI.cmPendingOnly ? '所有意见都已回复 👍' : '暂无意见'}</div>`}
-    ${comments.length > 4 ? `<button class="link-btn" data-action="more-comments">${UI.moreComments ? '收起' : `查看更多（共 ${comments.length} 条）`}</button>` : ''}
+
+  const showNoticeTab = can('comment') && notices.length > 0;
+  const activeTab = showNoticeTab ? (UI.homeTab || 'notices') : 'comments';
+
+  const commentsBody = shown.map((e) => {
+    const p = patent(e.patent_id);
+    const k = EVENT_KINDS[e.kind] || EVENT_KINDS.note;
+    const pend = commentPending(e, p);
+    const mineP = p.owner_id === S.me.id;
+    const status = pend
+      ? (mineP ? '<span class="badge-new">未读</span>' : '<span class="badge-wait">待回复</span>')
+      : (eventsOf(p.id).some((x) => x.author_id === p.owner_id && ts(x.created_at) > ts(e.created_at))
+        || filesOf(p.id).some((f) => f.uploaded_by === p.owner_id && ts(f.created_at) > ts(e.created_at))
+        ? '<span class="badge-ok">已回复</span>' : '<span class="badge-ok">已读</span>');
+    return `<a class="cm-row ${pend ? '' : 'handled'}" href="#/patent/${p.id}">
+      <span class="cm-date">${fmtShort(e.happened_on)}</span>
+      <span class="ev-dot ${k.cls}"></span>
+      <span class="cm-text">${who(profile(e.author_id))} 对 ${who(profile(p.owner_id))}《${esc(p.title)}》${k.verb}${e.content ? '：' : ''}<span class="muted">${esc(e.content)}</span></span>
+      ${status}
+    </a>`;
+  }).join('') || `<div class="empty small">${UI.cmPendingOnly ? '所有意见都已回复 👍' : '暂无意见'}</div>`;
+
+  const attentionPanel = `<section class="card home-panel">
+    <div class="hp-head">
+      ${showNoticeTab ? `<div class="hp-tabs">
+        <button class="hp-tab ${activeTab === 'notices' ? 'on' : ''}" data-action="home-tab" data-tab="notices">待查看的新动态 <span class="count hot">${notices.length}</span></button>
+        <button class="hp-tab ${activeTab === 'comments' ? 'on' : ''}" data-action="home-tab" data-tab="comments">专利中心 / 老师意见 <span class="count">${allComments.length}</span></button>
+      </div>` : `<h2 class="sec-title in-card" style="margin:0">专利中心 / 老师意见 <span class="count">${allComments.length}</span></h2>`}
+      <div class="hp-right">
+        ${activeTab === 'notices'
+          ? `<button class="link-btn" data-action="dismiss-all" style="padding:0">全部忽略</button>`
+          : `<div class="seg mini">
+              <button class="${UI.cmPendingOnly ? '' : 'on'}" data-action="cm-filter" data-v="all">全部</button>
+              <button class="${UI.cmPendingOnly ? 'on' : ''}" data-action="cm-filter" data-v="pending">待回复 ${nPendingC}</button>
+            </div>`}
+      </div>
+    </div>
+    ${activeTab === 'notices'
+      ? `<p class="muted small nt-tip">撰写人在你上次处理之后新增的提交、修改和文件。你在该条目里留下意见或上传文件后自动消失，也可以点「忽略」。</p>${noticeList(notices)}`
+      : `${commentsBody}${comments.length > 4 ? `<button class="link-btn" data-action="more-comments">${UI.moreComments ? '收起' : `查看更多（共 ${comments.length} 条）`}</button>` : ''}`}
   </section>`;
 
   const recentEvents = S.events.filter((e) => patent(e.patent_id)).slice()
@@ -384,20 +513,20 @@ function viewHome() {
     `<div class="empty">还没有在首页显示的成员。${can('manage') ? '可在「管理 → 账号」里勾选「首页显示」。' : ''}</div>`;
 
   return `
-    <div class="page-head">
-      <div><h1>团队进度</h1><p class="muted">${today()} · ${boardMembers().length} 位成员</p></div>
-      ${canCreate() ? `<button class="btn primary" data-action="new-patent">${icon.plus}新建条目</button>` : ''}
-    </div>
-    <div class="stats">${stats}</div>
-    ${can('comment') && myNotices().length ? `<section class="card nt-box">
-      <div class="cm-head"><h2 class="sec-title in-card">待查看的新动态 <span class="count ${myNotices().length ? 'hot' : ''}">${myNotices().length}</span></h2>
-        ${myNotices().length ? '<button class="link-btn" data-action="dismiss-all">全部忽略</button>' : ''}</div>
-      <p class="muted small nt-tip">撰写人在你上次处理之后新增的提交、修改和文件。你在该条目里留下意见或上传文件后自动消失，也可以点「忽略」。</p>
-      ${noticeList(myNotices())}
-    </section>` : ''}
-    ${commentBox}
+    <section class="hero-band band-navy">
+      <canvas class="net-canvas" data-net data-theme="dark" data-density="0.6" aria-hidden="true"></canvas>
+      <div class="hero-top">
+        <div>
+          <h1 class="hero-title">团队进度 <span class="hero-en">OVERVIEW</span></h1>
+          <p class="hero-sub">${today()} · ${boardMembers().length} 位成员参与撰写 · 点击统计卡片快速筛选</p>
+        </div>
+        ${canCreate() ? `<button class="btn warm" data-action="new-patent">${icon.plus}新建条目</button>` : ''}
+      </div>
+      <div class="stats" style="${statItems.length > 5 ? 'grid-template-columns:repeat(auto-fit,minmax(160px,1fr))' : ''}">${stats}</div>
+    </section>
+    ${attentionPanel}
     ${feed}
-    <h2 class="sec-title">成员</h2>
+    <h2 class="sec-title accent-bar">成员进度</h2>
     <div class="member-grid">${members}</div>`;
 }
 
@@ -412,7 +541,6 @@ function stageBar(list) {
 }
 
 function memberCard(m) {
-  // 与个人页一致：按新建顺序
   const list = patentsOf(m.id).slice().sort((a, b) => ts(a.created_at) - ts(b.created_at));
   const done = list.filter(isDone).length;
   const nNew = list.filter((p) => newComments(p).length).length;
@@ -429,7 +557,8 @@ function memberCard(m) {
     ${stageBar(list)}
     <ul class="mc-list">
       ${list.map((p, i) => `<li class="${i >= 3 ? 'extra' : ''} ${isDone(p) ? 'done' : ''}"><a href="#/patent/${p.id}">
-        <span class="mc-t">${isDone(p) ? `<span class="done-ic">${icon.check}</span>` : ''}${esc(p.title)}</span><span class="mc-b">${pendingBadge(p)}${noticeBadge(p)}</span>
+        <span class="mc-t">${isDone(p) ? `<span class="done-ic">${icon.check}</span>` : ''}${esc(p.title)}</span>
+        <span class="mc-b">${dueAlertBadge(p)}${pendingBadge(p)}${noticeBadge(p)}</span>
         ${bar(p.progress, 'thin')}<span class="mc-p">${p.progress}%</span>${pill(p.stage, 'sm')}</a></li>`).join('')}
       ${!list.length ? '<li class="more">暂无条目</li>' : ''}
     </ul>
@@ -441,6 +570,8 @@ function memberCard(m) {
 // ======================= 个人页 =======================
 function viewMember(m) {
   const list = patentsOf(m.id).slice().sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  const done = list.filter(isDone).length;
+  const submitted = list.filter(isSubmitted).length;
   const canNew = can('edit_all') || (can('own') && m.id === S.me.id);
   const rows = list.map(itemRow).join('') || `<div class="empty">还没有条目${canNew ? '，点击右上角「新建条目」添加' : ''}</div>`;
   return `
@@ -448,7 +579,7 @@ function viewMember(m) {
     <div class="page-head">
       <div class="person-head">${avatar(m, 'xl')}<div>
         <h1>${esc(m.name)} <span class="role-tag lg">${esc(roleOf(m).label)}</span></h1>
-        <p class="muted">${list.length} 篇 · 平均进度 ${avg(list.map((p) => p.progress))}% · 已交专利中心 ${list.filter((p) => lastEvent(p.id, 'submit')).length}</p>
+        <p class="muted">${list.length} 篇 · 已交专利中心 ${submitted}${done ? ` · <span class="good-text">已完成 ${done}</span>` : ''}</p>
       </div></div>
       <div class="head-actions">
         ${canDelMember(m) ? `<button class="btn ghost danger-text" data-action="del-member" data-id="${m.id}">${icon.trash}${m.id === S.me.id ? '注销我的账号' : '删除成员'}</button>` : ''}
@@ -463,12 +594,13 @@ function itemRow(p) {
   const sub = firstEvent(p.id, 'submit');
   const fb = eventsOf(p.id).find((e) => isReviewComment(e, p));
   const nf = filesOf(p.id).length;
+  const fbKind = fb ? (EVENT_KINDS[fb.kind] || EVENT_KINDS.note) : null;
   return `<a class="card item-row ${isDone(p) ? 'done' : ''}" href="#/patent/${p.id}">
     <div class="ir-main">
-      <div class="ir-title">${esc(p.title)} ${doneBadge(p)}${pendingBadge(p)}${noticeBadge(p)}</div>
+      <div class="ir-title">${esc(p.title)} ${doneBadge(p)}${dueAlertBadge(p)}${pendingBadge(p)}${noticeBadge(p)}</div>
       <div class="ir-meta"><span class="tag">${esc(p.kind)}</span><span class="muted">更新于 ${relTime(p.updated_at)}</span>
         ${p.due_date ? `<span class="muted">· 截止 ${fmtDate(p.due_date)}</span>` : ''}</div>
-      ${fb ? `<div class="ir-fb"><span class="ev-dot ${EVENT_KINDS[fb.kind].cls}"></span><b>${fmtShort(fb.happened_on)} ${esc(profile(fb.author_id)?.name || '')}：</b>${esc(fb.content)}</div>` : ''}
+      ${fb ? `<div class="ir-fb"><span class="ev-dot ${fbKind.cls}"></span><b>${fmtShort(fb.happened_on)} ${esc(profile(fb.author_id)?.name || '')}：</b>${esc(fb.content)}</div>` : ''}
     </div>
     <div class="ir-prog">${bar(p.progress)}<span>${p.progress}%</span></div>
     <div class="ir-stage">${pill(p.stage)}</div>
@@ -480,52 +612,15 @@ function itemRow(p) {
   </a>`;
 }
 
-// ======================= 条目详情 =======================
-function viewPatent(p) {
+// ======================= 条目详情（支持局部刷新，不打断右侧文档阅读） =======================
+function detailTopHtml(p) {
   const owner = profile(p.owner_id);
   const editable = canEdit(p);
   const evs = eventsOf(p.id);
-  const fs = filesOf(p.id);
   const sub = firstEvent(p.id, 'submit');
   const fb = evs.find((e) => isReviewComment(e, p));
   const nNew = newComments(p).length;
   const nItems = noticeItems(p);
-  const nIds = new Set(nItems.map((x) => x.id));
-
-  const timeline = evs.map((e) => {
-    const k = EVENT_KINDS[e.kind] || EVENT_KINDS.note;
-    const fromOther = isReviewComment(e, p);
-    const pend = fromOther && commentPending(e, p);
-    const isNew = pend && p.owner_id === S.me.id;
-    const isWait = pend && p.owner_id !== S.me.id;
-    return `<li class="tl-item ${fromOther ? 'from-other' : ''} ${nIds.has(e.id) ? 'is-notice' : ''}">
-      <span class="ev-dot ${k.cls}"></span>
-      <div class="tl-body">
-        <div class="tl-top"><b>${k.label}</b>${who(profile(e.author_id))}<span class="muted">${fmtDate(e.happened_on)}</span>
-          ${isNew ? '<span class="badge-new">新</span>' : ''}${isWait ? '<span class="badge-wait">待回复</span>' : ''}${nIds.has(e.id) ? '<span class="badge-notice">新动态</span>' : ''}
-          ${canDelEvent(e, p) ? `<button class="icon-btn subtle" data-action="del-event" data-id="${e.id}" title="删除">${icon.trash}</button>` : ''}</div>
-        ${e.content ? `<div class="tl-content">${esc(e.content)}</div>` : ''}
-      </div></li>`;
-  }).join('');
-
-  // 预览：默认第一个可预览的文件
-  let pvId = UI.preview[p.id];
-  if (!fs.some((f) => f.id === pvId)) pvId = (fs.find((f) => previewKind(f.name)) || fs[0])?.id;
-  const pvFile = fs.find((f) => f.id === pvId);
-
-  const files = fs.map((f) => `<li class="file-item ${f.id === pvId ? 'on' : ''}">
-      <button class="file-pick" data-action="pv-file" data-id="${f.id}" title="预览">
-        <span class="ftype ${typeLabel(f.name).cls}">${esc(typeLabel(f.name).text)}</span>
-        <span class="file-main"><span class="file-name">${esc(f.name)}</span>
-          <span class="muted small">${nIds.has(f.id) ? '<span class="badge-notice">新</span> ' : ''}${fmtSize(f.size)} · ${esc(profile(f.uploaded_by)?.name || '')} · ${relTime(f.created_at)}${f.note ? ` · ${esc(f.note)}` : ''}</span></span>
-      </button>
-      <button class="icon-btn" data-action="dl-file" data-id="${f.id}" title="下载">${icon.download}</button>
-      ${canDelFile(f, p) ? `<button class="icon-btn subtle" data-action="del-file" data-id="${f.id}" title="删除">${icon.trash}</button>` : ''}
-    </li>`).join('');
-
-  const kinds = kindsFor(p);
-  const defKind = editable ? 'submit' : 'feedback';
-  const kindOpts = kinds.map((k) => `<option value="${k}" ${k === defKind ? 'selected' : ''}>${EVENT_KINDS[k].label}</option>`).join('');
   const stageOpts = (sel) => STAGES.map((s) => `<option ${s.name === sel ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
 
   let note = '';
@@ -533,12 +628,12 @@ function viewPatent(p) {
   else if (!editable) note = `<div class="readonly-note">只读 · 这是 ${esc(owner?.name || '')} 的条目，你可以查看和下载文件</div>`;
 
   return `
-    <div class="crumbs"><a href="#/">总览</a>${icon.chevron}<a href="#/member/${owner?.id}">${esc(owner?.name || '')}</a>${icon.chevron}<span class="clip">${esc(p.title)}</span></div>
+    <div class="crumbs"><a href="#/">总览</a>${icon.chevron}${owner ? `<a href="#/member/${owner.id}">${esc(owner.name)}</a>` : '<span>已删除成员</span>'}${icon.chevron}<span class="clip">${esc(p.title)}</span></div>
     <div class="page-head detail-head">
       <div>
-        <div class="tags"><span class="tag">${esc(p.kind)}</span>${pill(p.stage)}${pendingBadge(p)}</div>
+        <div class="tags"><span class="tag">${esc(p.kind)}</span>${pill(p.stage)}${dueAlertBadge(p)}${pendingBadge(p)}</div>
         <h1 class="detail-title">${esc(p.title)}</h1>
-        <p class="muted">撰写人 ${esc(owner?.name || '')} · 创建于 ${fmtDate(p.created_at)} · 更新于 ${relTime(p.updated_at)}</p>
+        <p class="muted">撰写人 ${esc(owner?.name || '已删除成员')} · 创建于 ${fmtDate(p.created_at)} · 更新于 ${relTime(p.updated_at)}</p>
       </div>
       ${editable ? `<div class="head-actions">
         <button class="btn" data-action="edit-patent" data-id="${p.id}">${icon.edit}编辑</button>
@@ -559,7 +654,7 @@ function viewPatent(p) {
         ${editable ? `<select class="stage-select" data-change="stage" data-id="${p.id}">${stageOpts(p.stage)}</select>` : pill(p.stage)}</div>
       <div class="ov-cell"><div class="ov-k">首次提交</div><div class="ov-v">${sub ? fmtDate(sub.happened_on) : '—'}</div></div>
       <div class="ov-cell"><div class="ov-k">最近意见</div><div class="ov-v">${fb ? fmtDate(fb.happened_on) : '—'}</div></div>
-      <div class="ov-cell"><div class="ov-k">截止日期</div><div class="ov-v">${p.due_date ? fmtDate(p.due_date) : '—'}</div></div>
+      <div class="ov-cell"><div class="ov-k">截止日期</div><div class="ov-v">${p.due_date ? `${fmtDate(p.due_date)}${dueAlertBadge(p)}` : '—'}</div></div>
     </div>
     ${isDone(p) ? `<div class="done-bar">${icon.check}<span>该条目已完成（${esc(p.stage)}）</span></div>` : ''}
     ${nNew && p.owner_id === S.me.id ? `<div class="notice-bar mine">${icon.bell}<span>你有 <b>${nNew}</b> 条新意见。添加记录或上传文件回复后会自动消除；只是通知性质的意见，可以直接点「知道了」。</span>
@@ -567,55 +662,163 @@ function viewPatent(p) {
     ${nItems.length ? `<div class="notice-bar">${icon.bell}<span>${who(owner)} 在你上次处理之后有 <b>${nItems.length}</b> 条新动态：${esc(noticeSummary(nItems))}。留下意见后会自动标为已处理。</span>
       <button class="btn sm" data-action="dismiss" data-id="${p.id}">标为已处理</button></div>` : ''}
     ${note}
-    ${p.description ? `<div class="card desc"><div class="ov-k">说明</div><div class="desc-text">${esc(p.description)}</div></div>` : ''}
+    ${p.description ? `<div class="card desc"><div class="ov-k">说明</div><div class="desc-text">${esc(p.description)}</div></div>` : ''}`;
+}
 
-    <div class="detail-grid">
-      <section class="card">
-        <h2 class="sec-title in-card">进展记录 <span class="count">${evs.length}</span></h2>
-        ${canAddEvent(p) ? `<form class="event-form" data-form="add-event" data-id="${p.id}">
-          <div class="ef-row">
-            <select name="kind" data-change="event-kind">${kindOpts}</select>
-            <input type="date" name="happened_on" value="${today()}" required>
-          </div>
-          <textarea name="content" rows="2" placeholder="${editable ? '内容：提交了哪些材料 / 收到的意见 / 修改说明…' : '意见 / 批注内容，会同步显示在撰写人的进展记录和首页'}"></textarea>
-          <div class="ef-row">
-            ${editable ? `<label class="inline muted small">同时把阶段改为
-              <select name="stage_sync"><option value="">不变</option>${STAGES.map((s) => `<option ${s.name === EVENT_KINDS[defKind].stage ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>` : '<span></span>'}
-            <button class="btn primary sm" type="submit">${icon.send}${editable ? '添加记录' : '提交意见'}</button>
-          </div>
-        </form>` : ''}
-        <ul class="timeline">${timeline || '<li class="empty small">还没有记录</li>'}</ul>
-      </section>
+function detailTimelineHtml(p) {
+  const evs = eventsOf(p.id);
+  const nIds = new Set(noticeItems(p).map((x) => x.id));
+  return evs.map((e) => {
+    const k = EVENT_KINDS[e.kind] || EVENT_KINDS.note;
+    const fromOther = isReviewComment(e, p);
+    const pend = fromOther && commentPending(e, p);
+    const isNew = pend && p.owner_id === S.me.id;
+    const isWait = pend && p.owner_id !== S.me.id;
+    return `<li class="tl-item ${fromOther ? 'from-other' : ''} ${nIds.has(e.id) ? 'is-notice' : ''}">
+      <span class="ev-dot ${k.cls}"></span>
+      <div class="tl-body">
+        <div class="tl-top"><b>${k.label}</b>${who(profile(e.author_id))}<span class="muted">${fmtDate(e.happened_on)}</span>
+          ${isNew ? '<span class="badge-new">新</span>' : ''}${isWait ? '<span class="badge-wait">待回复</span>' : ''}${nIds.has(e.id) ? '<span class="badge-notice">新动态</span>' : ''}
+          ${canEditEvent(e, p) ? `<span class="tl-actions">
+            <button class="icon-btn" data-action="edit-event" data-id="${e.id}" title="编辑记录">${icon.edit}</button>
+            <button class="icon-btn subtle" data-action="del-event" data-id="${e.id}" title="删除记录">${icon.trash}</button>
+          </span>` : ''}</div>
+        ${e.content ? `<div class="tl-content">${esc(e.content)}</div>` : ''}
+      </div></li>`;
+  }).join('') || '<li class="empty small">还没有记录</li>';
+}
 
-      <section class="card files-card">
-        <h2 class="sec-title in-card">文件 <span class="count">${fs.length}</span></h2>
-        ${pvFile ? pvBoxHtml(pvFile) : ''}
-        ${canUpload(p) ? `<label class="dropzone" data-drop="${p.id}">
-          <input type="file" multiple data-change="upload" data-id="${p.id}" hidden>
-          ${icon.upload}<span>点击或拖拽文件上传${editable ? '' : '（批注文件）'}</span><span class="muted small">单个文件 ≤ ${cfg.MAX_FILE_MB} MB</span>
-        </label>
-        <input class="file-note" placeholder="文件备注（可选，例如：说明书 v3 / 批注版）" data-file-note>` : ''}
-        <ul class="file-list">${files || '<li class="empty small">还没有文件</li>'}</ul>
-      </section>
+function detailFilesListHtml(p, pvId) {
+  const fs = filesOf(p.id);
+  const nIds = new Set(noticeItems(p).map((x) => x.id));
+  return fs.map((f) => `<li class="file-item ${f.id === pvId ? 'on' : ''}">
+      <button class="file-pick" data-action="pv-file" data-id="${f.id}" title="预览">
+        <span class="ftype ${typeLabel(f.name).cls}">${esc(typeLabel(f.name).text)}</span>
+        <span class="file-main"><span class="file-name">${esc(f.name)}</span>
+          <span class="muted small">${nIds.has(f.id) ? '<span class="badge-notice">新</span> ' : ''}${fmtSize(f.size)} · ${esc(profile(f.uploaded_by)?.name || '')} · ${relTime(f.created_at)}${f.note ? ` · ${esc(f.note)}` : ''}</span></span>
+      </button>
+      <span class="file-actions">
+        ${canDelFile(f, p) ? `<button class="icon-btn" data-action="edit-file-note" data-id="${f.id}" title="修改备注">${icon.edit}</button>` : ''}
+        <button class="icon-btn" data-action="dl-file" data-id="${f.id}" title="下载">${icon.download}</button>
+        ${canDelFile(f, p) ? `<button class="icon-btn subtle" data-action="del-file" data-id="${f.id}" title="删除">${icon.trash}</button>` : ''}
+      </span>
+    </li>`).join('') || '<li class="empty small">还没有文件</li>';
+}
+
+function resolvePvFile(p) {
+  const fs = filesOf(p.id);
+  let pvId = UI.preview[p.id];
+  if (!fs.some((f) => f.id === pvId)) pvId = (fs.find((f) => previewKind(f.name)) || fs[0])?.id;
+  return { fs, pvId, pvFile: fs.find((f) => f.id === pvId) || null };
+}
+
+function viewPatent(p) {
+  const editable = canEdit(p);
+  const evs = eventsOf(p.id);
+  const { fs, pvId, pvFile } = resolvePvFile(p);
+
+  const kinds = kindsFor(p);
+  // 管理员看别人条目时默认选「老师批注」，自己看自己条目默认选「提交专利中心」
+  const defKind = p.owner_id === S.me.id ? 'submit' : (kinds.includes('advisor') ? 'advisor' : kinds[0]);
+  const kindOpts = kinds.map((k) => `<option value="${k}" ${k === defKind ? 'selected' : ''}>${EVENT_KINDS[k].label}</option>`).join('');
+
+  return `
+    <div data-detail-page="${p.id}">
+      <div data-detail-top>${detailTopHtml(p)}</div>
+      <div class="detail-grid ${UI.widePv ? 'wide-pv' : ''}" data-detail-grid>
+        <section class="card">
+          <h2 class="sec-title in-card">进展记录 <span class="count" data-ev-count>${evs.length}</span></h2>
+          ${canAddEvent(p) ? `<form class="event-form" data-form="add-event" data-id="${p.id}">
+            <div class="ef-row">
+              <select name="kind" data-change="event-kind">${kindOpts}</select>
+              <input type="date" name="happened_on" value="${today()}" required>
+            </div>
+            <textarea name="content" rows="2" placeholder="${p.owner_id === S.me.id ? '内容：提交了哪些材料 / 收到的意见 / 修改说明…' : '意见 / 批注内容，会同步显示在撰写人的进展记录和首页'}"></textarea>
+            ${canUpload(p) ? `<div class="ef-attach">
+              <label class="ef-attach-btn">${icon.clip}<span>顺手附带文件</span><input type="file" name="attach" hidden data-change="ev-attach"></label>
+              <span class="ef-attach-name" data-attach-name></span>
+              <button type="button" class="icon-btn" data-action="clear-attach" title="移除附件" hidden style="width:22px;height:22px">${icon.x}</button>
+            </div>` : ''}
+            <div class="ef-row">
+              ${editable ? `<label class="inline muted small">同时把阶段改为
+                <select name="stage_sync"><option value="">不变</option>${STAGES.map((s) => `<option ${s.name === EVENT_KINDS[defKind].stage ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>` : '<span></span>'}
+              <button class="btn primary sm" type="submit">${icon.send}${p.owner_id === S.me.id ? '添加记录' : '提交意见'}</button>
+            </div>
+          </form>` : ''}
+          <ul class="timeline" data-timeline>${detailTimelineHtml(p)}</ul>
+        </section>
+
+        <section class="card files-card">
+          <div class="card-head-row">
+            <h2 class="sec-title in-card">文件 <span class="count" data-files-count>${fs.length}</span></h2>
+            <button class="icon-btn ${UI.widePv ? 'active' : ''}" data-action="pv-wide" title="${UI.widePv ? '切换回左右分栏' : '切换为宽屏预览'}">${icon.wide}</button>
+          </div>
+          <div data-pv-slot>${pvFile ? pvBoxHtml(pvFile) : ''}</div>
+          ${canUpload(p) ? `<label class="dropzone" data-drop="${p.id}">
+            <input type="file" multiple data-change="upload" data-id="${p.id}" hidden>
+            ${icon.upload}<span data-drop-label>点击或拖拽文件上传${editable ? '' : '（批注文件）'}</span>
+            <span class="muted small">单个文件 ≤ ${cfg.MAX_FILE_MB} MB</span>
+            <div class="upload-prog" hidden><div class="upload-prog-bar"></div></div>
+          </label>
+          <input class="file-note" placeholder="文件备注（可选，例如：说明书 v3 / 批注版）" data-file-note>` : ''}
+          <ul class="file-list" data-file-list>${detailFilesListHtml(p, pvId)}</ul>
+        </section>
+      </div>
     </div>`;
 }
 
+// 详情页局部更新：不破坏右侧预览框及其阅读滚动位置
+function refreshDetailSoft(pid) {
+  const wrap = root.querySelector(`[data-detail-page="${pid}"]`);
+  const p = patent(pid);
+  if (!wrap || !p) return false;
+  const top = wrap.querySelector('[data-detail-top]');
+  const tl = wrap.querySelector('[data-timeline]');
+  const evc = wrap.querySelector('[data-ev-count]');
+  const flist = wrap.querySelector('[data-file-list]');
+  const fc = wrap.querySelector('[data-files-count]');
+  if (top) top.innerHTML = detailTopHtml(p);
+  if (tl) tl.innerHTML = detailTimelineHtml(p);
+  if (evc) evc.textContent = eventsOf(p.id).length;
+
+  const { fs, pvId, pvFile } = resolvePvFile(p);
+  if (fc) fc.textContent = fs.length;
+  if (flist) flist.innerHTML = detailFilesListHtml(p, pvId);
+
+  const slot = wrap.querySelector('[data-pv-slot]');
+  const curBox = slot?.querySelector('[data-pv]');
+  if (!pvFile) {
+    if (slot) slot.innerHTML = '';
+  } else if (!curBox) {
+    slot.innerHTML = pvBoxHtml(pvFile);
+    fillPreview(slot.querySelector('[data-pv]'), pvFile);
+  } else if (curBox.dataset.pv !== pvFile.id) {
+    mountPreview(curBox, pvFile);
+  } else {
+    // 仅刷新工具栏（如文件总数变更），保留已渲染的文档/PDF 视图与滚动位置
+    const head = curBox.querySelector('.pv-head');
+    if (head) head.innerHTML = pvHeadHtml(pvFile, false, curBox.dataset.subKind || previewKind(pvFile.name));
+  }
+  return true;
+}
+
 // ---------- 文件预览 ----------
-function pvHeadHtml(f, full) {
+function pvHeadHtml(f, full, activeKind = previewKind(f.name)) {
   const files = filesOf(f.patent_id);
   const i = files.findIndex((x) => x.id === f.id);
   const t = typeLabel(f.name);
-  const k = previewKind(f.name);
+  const canOpenTab = activeKind === 'pdf' || activeKind === 'image';
   return `<span class="ftype ${t.cls}">${esc(t.text)}</span>
     <span class="pv-name" title="${esc(f.name)}">${esc(f.name)}</span>
     ${files.length > 1 ? `<span class="pv-nav">
-      <button class="icon-btn" data-action="pv-step" data-d="-1" title="上一个文件">${icon.back}</button>
+      <button class="icon-btn" data-action="pv-step" data-d="-1" title="上一个文件 (←)">${icon.back}</button>
       <span class="pv-count">${i + 1} / ${files.length}</span>
-      <button class="icon-btn" data-action="pv-step" data-d="1" title="下一个文件">${icon.chevron}</button></span>` : ''}
-    <span class="pv-zoom ${k === 'pdf' || !k ? 'off' : ''}" title="缩放">
+      <button class="icon-btn" data-action="pv-step" data-d="1" title="下一个文件 (→)">${icon.chevron}</button></span>` : ''}
+    <span class="pv-zoom ${activeKind === 'pdf' || !activeKind ? 'off' : ''}" title="缩放">
       <button class="icon-btn" data-action="pv-zoom" data-d="-1" title="缩小">−</button>
       <button class="pv-zl" data-action="pv-zoom" data-d="0" title="恢复 100%">${Math.round(UI.zoom * 100)}%</button>
       <button class="icon-btn" data-action="pv-zoom" data-d="1" title="放大">+</button></span>
+    ${canOpenTab ? `<button class="icon-btn" data-action="pv-open" data-id="${f.id}" title="在新标签页打开">${icon.external}</button>` : ''}
     ${full ? '' : `<button class="icon-btn" data-action="pv-full" title="全屏预览">${icon.expand}</button>`}
     <button class="icon-btn" data-action="dl-file" data-id="${f.id}" title="下载">${icon.download}</button>`;
 }
@@ -623,13 +826,15 @@ function pvHeadHtml(f, full) {
 function pvBoxHtml(f, full = false) {
   return `<div class="pv-box ${full ? 'full' : ''}" data-pv="${f.id}">
     <div class="pv-head">${pvHeadHtml(f, full)}</div>
-    <div class="pv-body" style="--pvz:${UI.zoom};${full ? '' : `height:${UI.pvHeight}px`}"><div class="pv-msg">加载预览…</div></div>
+    <div class="pv-body" style="--pvz:${UI.zoom};${full ? '' : `--pvh:${UI.pvHeight}px`}"><div class="pv-msg">加载预览…</div></div>
+    ${full ? '' : '<div class="pv-resizer" data-pv-resize title="上下拖动调整预览高度"><i></i><span>拖动调高</span><i></i></div>'}
   </div>`;
 }
 
 // 在同一个预览框里换文件（不重绘整页）
 function mountPreview(box, f) {
   box.dataset.pv = f.id;
+  box.dataset.subKind = previewKind(f.name) || '';
   box.querySelector('.pv-head').innerHTML = pvHeadHtml(f, box.classList.contains('full'));
   fillPreview(box, f);
 }
@@ -647,7 +852,14 @@ async function fillPreview(box, file, force = false) {
   }
   body.innerHTML = `<div class="pv-msg"><div class="spinner sm"></div>加载预览…</div>`;
   try {
-    const node = await buildPreview(file, () => api.fileBlob(file));
+    const node = await buildPreview(file, () => api.fileBlob(file), {
+      onKind(subKind) {
+        if (!box.isConnected || box.dataset.pv !== file.id) return;
+        box.dataset.subKind = subKind || '';
+        const z = box.querySelector('.pv-zoom');
+        if (z) z.classList.toggle('off', subKind === 'pdf' || !subKind);
+      },
+    });
     if (!box.isConnected || box.dataset.pv !== file.id) return;
     body.replaceChildren(node);
   } catch (e) {
@@ -655,80 +867,194 @@ async function fillPreview(box, file, force = false) {
   }
 }
 
-let pvObserver;
 function afterRender() {
+  mountNetCanvases(root);
   const box = root.querySelector('[data-pv]');
   if (box) {
     const f = S.files.find((x) => x.id === box.dataset.pv);
     if (f) fillPreview(box, f);
-    // 记住拖动后的预览框高度
-    pvObserver?.disconnect();
-    let t;
-    pvObserver = new ResizeObserver(([en]) => {
-      clearTimeout(t);
-      t = setTimeout(() => {
-        const h = Math.round(en.target.getBoundingClientRect().height);
-        if (h > 150 && Math.abs(h - UI.pvHeight) > 4) { UI.pvHeight = h; localStorage.setItem('pt_pv_height', h); }
-      }, 300);
-    });
-    pvObserver.observe(box.querySelector('.pv-body'));
   }
 }
 
-// ======================= 全部条目 =======================
-const F = { q: '', owner: '', stage: '', kind: '', flag: '' };
-const FLAGS = [['submitted', '已交专利中心'], ['done', '已完成'], ['notdone', '未完成'], ['pending', '意见待回复']];
+// 底部拖拽条调高（解决 PDF iframe 遮挡原生 resize 的问题）
+document.addEventListener('pointerdown', (e) => {
+  const handle = e.target.closest('[data-pv-resize]');
+  if (!handle) return;
+  const box = handle.closest('.pv-box');
+  const body = box?.querySelector('.pv-body');
+  if (!body) return;
+  e.preventDefault();
+  handle.classList.add('dragging');
+  const startY = e.clientY;
+  const startH = body.getBoundingClientRect().height;
+  const iframes = box.querySelectorAll('iframe');
+  iframes.forEach((f) => { f.style.pointerEvents = 'none'; });
+
+  const onMove = (ev) => {
+    const h = clamp(Math.round(startH + (ev.clientY - startY)), 260, Math.min(900, Math.round(window.innerHeight * 0.88)));
+    UI.pvHeight = h;
+    body.style.setProperty('--pvh', `${h}px`);
+  };
+  const onUp = () => {
+    handle.classList.remove('dragging');
+    iframes.forEach((f) => { f.style.pointerEvents = ''; });
+    localStorage.setItem('pt_pv_height', UI.pvHeight);
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+});
+
+// ======================= 全部条目（支持排序 + 导出 CSV + 截止日期） =======================
+const F = { q: '', owner: '', stage: '', kind: '', flag: '', sort: 'default', dir: 1 };
+const FLAGS = [['submitted', '已交专利中心'], ['done', '已完成'], ['notdone', '未完成'], ['pending', '意见待回复'], ['due', '临期 / 逾期']];
 const flagOk = (p) => {
   switch (F.flag) {
-    case 'submitted': return !!lastEvent(p.id, 'submit');
+    case 'submitted': return isSubmitted(p);
     case 'done': return isDone(p);
     case 'notdone': return !isDone(p);
     case 'pending': return newComments(p).length > 0;
+    case 'due': { const d = dueInfo(p); return !!d && d.kind !== 'normal'; }
     default: return true;
   }
 };
+const hasFilters = () => Boolean(F.q || F.owner || F.stage || F.kind || F.flag);
+
+function filteredPatents() {
+  const order = new Map(S.profiles.map((p, i) => [p.id, i]));
+  const q = F.q.trim().toLowerCase();
+  const list = S.patents.filter((p) => {
+    if (q) {
+      const ownerName = (profile(p.owner_id)?.name || '').toLowerCase();
+      if (!p.title.toLowerCase().includes(q)
+        && !(p.description || '').toLowerCase().includes(q)
+        && !ownerName.includes(q)) return false;
+    }
+    return (!F.owner || p.owner_id === F.owner)
+      && (!F.stage || p.stage === F.stage)
+      && (!F.kind || p.kind === F.kind)
+      && flagOk(p);
+  });
+
+  const dir = F.dir;
+  return list.sort((a, b) => {
+    if (F.sort === 'progress') return (a.progress - b.progress) * dir;
+    if (F.sort === 'stage') return (stageRank(a.stage) - stageRank(b.stage)) * dir;
+    if (F.sort === 'submit') {
+      const sa = firstEvent(a.id, 'submit')?.happened_on || '';
+      const sb = firstEvent(b.id, 'submit')?.happened_on || '';
+      if (!sa && !sb) return 0;
+      if (!sa) return 1;
+      if (!sb) return -1;
+      return sa.localeCompare(sb) * dir;
+    }
+    if (F.sort === 'due') {
+      const da = a.due_date || '';
+      const db = b.due_date || '';
+      if (!da && !db) return 0;
+      if (!da) return 1;
+      if (!db) return -1;
+      return da.localeCompare(db) * dir;
+    }
+    if (F.sort === 'files') return (filesOf(a.id).length - filesOf(b.id).length) * dir;
+    if (F.sort === 'owner') return (profile(a.owner_id)?.name || '').localeCompare(profile(b.owner_id)?.name || '', 'zh-CN') * dir;
+    return ((order.get(a.owner_id) ?? 0) - (order.get(b.owner_id) ?? 0)) || String(a.created_at).localeCompare(String(b.created_at));
+  });
+}
 
 function viewAll() {
   const sel = (key, opts, label) =>
     `<select data-filter="${key}"><option value="">${label}</option>${opts.map(([v, t]) => `<option value="${esc(v)}" ${F[key] === v ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
   const owners = S.profiles.filter((p) => patentsOf(p.id).length || p.show_on_board);
+  const sortTh = (key, label, cls = '') => {
+    const on = F.sort === key;
+    const sc = on ? (F.dir === 1 ? 'sort-asc' : 'sort-desc') : '';
+    const arrow = on ? (F.dir === 1 ? '↑' : '↓') : '↕';
+    return `<th class="sortable ${sc} ${cls}" data-action="sort-all" data-sort="${key}">${label}<span class="sort-ic">${arrow}</span></th>`;
+  };
   return `
-    <div class="page-head"><div><h1>全部条目</h1><p class="muted">共 ${S.patents.length} 条 · <span data-count></span></p></div>
-      ${canCreate() ? `<button class="btn primary" data-action="new-patent">${icon.plus}新建条目</button>` : ''}</div>
+    <div class="page-head">
+      <div><h1>全部条目</h1><p class="muted">共 ${S.patents.length} 条 · <span data-count></span></p></div>
+      <div class="head-actions">
+        <button class="btn" data-action="export-csv" title="导出当前筛选结果为 Excel CSV">${icon.export}导出表格</button>
+        ${canCreate() ? `<button class="btn primary" data-action="new-patent">${icon.plus}新建条目</button>` : ''}
+      </div>
+    </div>
     <div class="filters">
-      <label class="search">${icon.search}<input data-filter="q" placeholder="搜索名称" value="${esc(F.q)}"></label>
+      <label class="search">${icon.search}<input data-filter="q" placeholder="搜索名称、说明或撰写人" value="${esc(F.q)}"></label>
       ${sel('owner', owners.map((p) => [p.id, p.name]), '全部撰写人')}
       ${sel('stage', STAGES.map((s) => [s.name, s.name]), '全部阶段')}
       ${sel('kind', KINDS.map((k) => [k, k]), '全部类型')}
       ${sel('flag', FLAGS, '全部状态')}
+      <button class="btn ghost sm" data-action="clear-filters" ${hasFilters() ? '' : 'hidden'}>清空筛选</button>
     </div>
     <div class="card table-card"><table class="table">
-      <thead><tr><th class="num">#</th><th>名称</th><th>撰写人</th><th>进度</th><th>阶段</th><th>提交时间</th><th>最近意见</th><th class="num">文件</th></tr></thead>
+      <thead><tr>
+        <th class="num">#</th>
+        <th>名称</th>
+        ${sortTh('owner', '撰写人')}
+        ${sortTh('progress', '进度')}
+        ${sortTh('stage', '阶段')}
+        ${sortTh('submit', '提交时间')}
+        ${sortTh('due', '截止日期')}
+        <th>最近意见</th>
+        ${sortTh('files', '文件', 'num')}
+      </tr></thead>
       <tbody data-table>${tableRows()}</tbody></table></div>`;
 }
 
 function tableRows() {
-  const order = new Map(S.profiles.map((p, i) => [p.id, i]));
-  const list = S.patents
-    .filter((p) => (!F.q || p.title.toLowerCase().includes(F.q.toLowerCase()))
-      && (!F.owner || p.owner_id === F.owner) && (!F.stage || p.stage === F.stage) && (!F.kind || p.kind === F.kind) && flagOk(p))
-    .sort((a, b) => (order.get(a.owner_id) ?? 0) - (order.get(b.owner_id) ?? 0) || String(a.created_at).localeCompare(String(b.created_at)));
-  queueMicrotask(() => { const c = root.querySelector('[data-count]'); if (c) c.textContent = `当前显示 ${list.length} 条`; });
-  if (!list.length) return '<tr><td colspan="8" class="empty">没有匹配的条目</td></tr>';
+  const list = filteredPatents();
+  queueMicrotask(() => {
+    const c = root.querySelector('[data-count]');
+    if (c) c.textContent = `当前显示 ${list.length} 条`;
+    const clr = root.querySelector('[data-action=clear-filters]');
+    if (clr) clr.hidden = !hasFilters();
+  });
+  if (!list.length) return '<tr><td colspan="9" class="empty">没有匹配的条目</td></tr>';
   return list.map((p, i) => {
     const sub = firstEvent(p.id, 'submit');
     const fb = eventsOf(p.id).find((e) => isReviewComment(e, p));
+    const due = dueInfo(p);
     return `<tr data-href="#/patent/${p.id}" class="${isDone(p) ? 'done' : ''}">
       <td class="num muted">${i + 1}</td>
-      <td class="t-title"><span class="tag sm">${esc(p.kind)}</span>${isDone(p) ? `<span class="done-ic">${icon.check}</span>` : ''}${esc(p.title)} ${pendingBadge(p)}${noticeBadge(p)}</td>
+      <td class="t-title">
+        <span class="tag sm">${esc(p.kind)}</span>${isDone(p) ? `<span class="done-ic">${icon.check}</span>` : ''}<a class="t-title-link" href="#/patent/${p.id}">${esc(p.title)}</a> ${pendingBadge(p)}${noticeBadge(p)}
+      </td>
       <td class="nowrap">${esc(profile(p.owner_id)?.name || '')}</td>
       <td class="t-prog">${bar(p.progress, 'thin')}<span>${p.progress}%</span></td>
       <td>${pill(p.stage)}</td>
       <td class="nowrap">${sub ? fmtDate(sub.happened_on) : '<span class="muted">—</span>'}</td>
+      <td class="nowrap">${p.due_date ? (due && due.kind !== 'normal' ? `${dueAlertBadge(p)}` : fmtDate(p.due_date)) : '<span class="muted">—</span>'}</td>
       <td class="t-fb">${fb ? `<span class="nowrap">${fmtDate(fb.happened_on)} · ${esc(profile(fb.author_id)?.name || '')}</span><span class="muted fb-txt">${esc(fb.content)}</span>` : '<span class="muted">—</span>'}</td>
       <td class="num">${filesOf(p.id).length || '<span class="muted">0</span>'}</td>
     </tr>`;
   }).join('');
+}
+
+function exportCsv() {
+  const list = filteredPatents();
+  if (!list.length) return toast('当前没有可导出的条目', 'error');
+  const cell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const header = ['序号', '类型', '名称', '撰写人', '进度(%)', '阶段', '首次提交', '截止日期', '文件数', '最近意见', '说明'];
+  const rows = list.map((p, i) => {
+    const sub = firstEvent(p.id, 'submit');
+    const fb = eventsOf(p.id).find((e) => isReviewComment(e, p));
+    const fbTxt = fb ? `${fmtDate(fb.happened_on)} ${profile(fb.author_id)?.name || ''}：${fb.content}` : '';
+    return [i + 1, p.kind, p.title, profile(p.owner_id)?.name || '', p.progress, p.stage,
+      sub ? fmtDate(sub.happened_on) : '', p.due_date ? fmtDate(p.due_date) : '', filesOf(p.id).length, fbTxt, p.description || ''].map(cell).join(',');
+  });
+  const csv = '\uFEFF' + [header.map(cell).join(','), ...rows].join('\r\n');
+  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `专利进度_${today()}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(`已导出 ${list.length} 条记录`, 'ok');
 }
 
 // ======================= 管理 =======================
@@ -861,7 +1187,7 @@ function patentForm(p = null, ownerId = null) {
           title: fd.get('title').trim(),
           kind: fd.get('kind'),
           owner_id: can('edit_all') ? fd.get('owner_id') : (p?.owner_id || S.me.id),
-          progress: Math.max(0, Math.min(100, parseInt(fd.get('progress'), 10) || 0)),
+          progress: clamp(parseInt(fd.get('progress'), 10) || 0, 0, 100),
           stage: fd.get('stage'),
           due_date: fd.get('due_date') || null,
           description: fd.get('description').trim(),
@@ -873,9 +1199,64 @@ function patentForm(p = null, ownerId = null) {
         const ok = await run(async () => {
           if (p) await api.updatePatent(p.id, data);
           else created = await api.createPatent(data);
-        }, p ? '已保存' : '已创建');
+        }, p ? '已保存' : '已创建', { softDetail: p?.id || null });
         busy(btn, false);
         if (ok) { close(); if (created) location.hash = `#/patent/${created.id}`; }
+      });
+    },
+  });
+}
+
+function editEventForm(ev, p) {
+  const kinds = kindsFor(p);
+  const kindOpts = (kinds.includes(ev.kind) ? kinds : [ev.kind, ...kinds])
+    .map((k) => `<option value="${k}" ${k === ev.kind ? 'selected' : ''}>${esc((EVENT_KINDS[k] || EVENT_KINDS.note).label)}</option>`).join('');
+  openModal({
+    title: '编辑进展记录',
+    body: `<form class="form">
+      <div class="form-row">
+        <label class="field"><span>类型</span><select name="kind">${kindOpts}</select></label>
+        <label class="field"><span>日期</span><input type="date" name="happened_on" value="${fmtDate(ev.happened_on)}" required></label>
+      </div>
+      <label class="field"><span>内容</span><textarea name="content" rows="4">${esc(ev.content || '')}</textarea></label>
+      <div class="modal-actions"><button type="button" class="btn ghost" data-close>取消</button><button class="btn primary" type="submit">保存</button></div>
+    </form>`,
+    onMount(m, close) {
+      m.querySelector('form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const fd = new FormData(e.target);
+        const kind = fd.get('kind');
+        const content = fd.get('content').trim();
+        if (!content && kind !== 'submit') return toast('请填写内容', 'error');
+        const btn = e.target.querySelector('[type=submit]');
+        busy(btn, true, '保存中…');
+        const ok = await run(() => api.updateEvent(ev.id, {
+          kind, content, happened_on: fd.get('happened_on') || today(),
+        }), '记录已更新', { softDetail: p.id });
+        busy(btn, false);
+        if (ok) close();
+      });
+    },
+  });
+}
+
+function editFileNoteForm(f) {
+  openModal({
+    title: '修改文件备注',
+    body: `<form class="form">
+      <p class="muted small" style="margin:0">${esc(f.name)}</p>
+      <label class="field"><span>备注（如：说明书 v3 / 老师批注版 / 定稿）</span><input name="note" value="${esc(f.note || '')}" maxlength="120" placeholder="留空则清除备注"></label>
+      <div class="modal-actions"><button type="button" class="btn ghost" data-close>取消</button><button class="btn primary" type="submit">保存</button></div>
+    </form>`,
+    onMount(m, close) {
+      m.querySelector('form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const note = new FormData(e.target).get('note').trim();
+        const btn = e.target.querySelector('[type=submit]');
+        busy(btn, true, '保存中…');
+        const ok = await run(() => api.updateFile(f.id, { note }), '备注已更新', { softDetail: f.patent_id });
+        busy(btn, false);
+        if (ok) close();
       });
     },
   });
@@ -900,7 +1281,8 @@ function changePwForm() {
           await api.changePassword(fd.get('pw'));
           close();
           await api.signOut('global');
-          S.loaded = false; S.me = null;
+          clearPreviewCache();
+          S.loaded = false; S.me = null; UI.booted = false;
           if (location.hash && location.hash !== '#/') location.hash = '#/';
           UI.loginTab = 'login';
           renderLogin();
@@ -920,7 +1302,12 @@ function renameSelfForm() {
       m.querySelector('form').addEventListener('submit', async (e) => {
         e.preventDefault();
         const name = new FormData(e.target).get('name').trim();
-        if (name && await run(() => api.updateProfile(S.me.id, { name }), '已保存')) close();
+        const btn = e.target.querySelector('[type=submit]');
+        if (!name) return;
+        busy(btn, true, '保存中…');
+        const ok = await run(() => api.updateProfile(S.me.id, { name }), '已保存');
+        busy(btn, false);
+        if (ok) close();
       });
     },
   });
@@ -997,6 +1384,8 @@ function rosterImportForm() {
         const rows = String(fd.get('lines')).split('\n').map(parseAliases).filter((x) => x.length);
         const existing = new Set(S.roster.map((r) => r.name.toLowerCase()));
         let added = 0, skipped = 0;
+        const btn = e.target.querySelector('[type=submit]');
+        busy(btn, true, '导入中…');
         const ok = await run(async () => {
           for (const [name, ...aliases] of rows) {
             if (existing.has(name.toLowerCase())) { skipped++; continue; }
@@ -1004,6 +1393,7 @@ function rosterImportForm() {
             existing.add(name.toLowerCase()); added++;
           }
         });
+        busy(btn, false);
         if (ok) { toast(`已导入 ${added} 人${skipped ? `，跳过重名 ${skipped} 人` : ''}`, 'ok'); close(); }
       });
     },
@@ -1027,7 +1417,11 @@ function addRoleForm() {
           on_board: f.on_board.checked, sort_order: S.roles.length + 1 };
         PERMS.forEach(([k]) => { row[k] = f[k].checked; });
         if (!row.label) return;
-        if (await run(() => api.addRole(row), '已创建角色')) close();
+        const btn = f.querySelector('[type=submit]');
+        busy(btn, true, '创建中…');
+        const ok = await run(() => api.addRole(row), '已创建角色');
+        busy(btn, false);
+        if (ok) close();
       });
     },
   });
@@ -1072,7 +1466,8 @@ function deleteMemberForm(m) {
           close();
           if (self) {
             await api.signOut();
-            S.loaded = false; S.me = null; location.hash = '#/';
+            clearPreviewCache();
+            S.loaded = false; S.me = null; UI.booted = false; location.hash = '#/';
             renderLogin(); toast('账号已注销', 'ok');
             return;
           }
@@ -1088,7 +1483,7 @@ function deleteMemberForm(m) {
   });
 }
 
-// ======================= 文件上传 =======================
+// ======================= 文件上传（带实时进度 + 异常恢复） =======================
 async function uploadFiles(pid, fileList) {
   const files = [...fileList];
   if (!files.length) return;
@@ -1097,21 +1492,54 @@ async function uploadFiles(pid, fileList) {
   if (big.length) toast(`${big.map((f) => f.name).join('、')} 超过 ${cfg.MAX_FILE_MB} MB，已跳过`, 'error');
   const ok = files.filter((f) => f.size <= max);
   if (!ok.length) return;
-  const note = root.querySelector('[data-file-note]')?.value.trim() || '';
+  const noteInput = root.querySelector('[data-file-note]');
+  const note = noteInput?.value.trim() || '';
   const zone = root.querySelector('.dropzone');
+  const label = zone?.querySelector('[data-drop-label]');
+  const progBox = zone?.querySelector('.upload-prog');
+  const progBar = zone?.querySelector('.upload-prog-bar');
+  const origLabel = label?.textContent || '';
   zone?.classList.add('uploading');
-  const label = zone?.querySelector('span');
-  let n = 0;
-  const before = new Set(filesOf(pid).map((f) => f.id));
-  await run(async () => {
+  if (progBox) progBox.hidden = false;
+
+  let uploaded = 0;
+  let freshPreviewId = null;
+  try {
     for (const f of ok) {
-      if (label) label.textContent = `上传中 ${++n}/${ok.length}：${f.name}`;
-      await api.uploadFile(pid, f, note);
+      const idx = uploaded + 1;
+      if (label) label.textContent = `上传中 ${idx}/${ok.length}：${f.name} (0%)`;
+      if (progBar) progBar.style.width = '0%';
+      const saved = await api.uploadFile(pid, f, note, (pct) => {
+        if (label) label.textContent = `上传中 ${idx}/${ok.length}：${f.name} (${pct}%)`;
+        if (progBar) progBar.style.width = `${pct}%`;
+      });
+      uploaded++;
+      if (!freshPreviewId && saved?.id && previewKind(f.name)) freshPreviewId = saved.id;
     }
-    const d = await api.loadAll();
-    const fresh = d.files.find((f) => f.patent_id === pid && !before.has(f.id) && previewKind(f.name));
-    if (fresh) UI.preview[pid] = fresh.id;
-  }, `已上传 ${ok.length} 个文件`);
+    if (freshPreviewId) UI.preview[pid] = freshPreviewId;
+    if (noteInput) noteInput.value = '';
+    await reload();
+    if (!refreshDetailSoft(pid)) render();
+    else updateTopbarNotices();
+    toast(`已上传 ${uploaded} 个文件`, 'ok');
+  } catch (e) {
+    handleErr(e);
+    if (uploaded > 0) {
+      if (freshPreviewId) UI.preview[pid] = freshPreviewId;
+      try {
+        await reload();
+        if (!refreshDetailSoft(pid)) render();
+        else updateTopbarNotices();
+      } catch { /* ignore */ }
+    }
+  } finally {
+    if (zone?.isConnected) {
+      zone.classList.remove('uploading');
+      if (label) label.textContent = origLabel;
+      if (progBox) progBox.hidden = true;
+      if (progBar) progBar.style.width = '0%';
+    }
+  }
 }
 
 // ======================= 管理页自动保存 =======================
@@ -1125,7 +1553,7 @@ async function saveProfileField(t) {
     if (name === old.name) return;
     patch = { name };
   } else if (t.name === 'role') {
-    const next = S.roles.find((r) => r.key === t.value);
+    const next = IDX.roles.get(t.value);
     if (roleOf(old).can_manage && !next?.can_manage && !S.profiles.some((x) => x.id !== id && roleOf(x).can_manage)) {
       t.value = old.role; return toast('这是最后一位管理员，不能取消管理权限', 'error');
     }
@@ -1157,7 +1585,7 @@ async function saveRosterField(t) {
 
 async function saveRoleField(t) {
   const key = t.closest('tr[data-role]').dataset.role;
-  const old = S.roles.find((r) => r.key === key);
+  const old = IDX.roles.get(key);
   let patch;
   if (t.name === 'label') {
     const label = t.value.trim();
@@ -1178,14 +1606,38 @@ async function saveRoleField(t) {
 const actions = {
   menu(el) { const m = el.nextElementSibling; m.hidden = !m.hidden; },
   bell(el) { const m = el.nextElementSibling; m.hidden = !m.hidden; },
-  async dismiss(el) { await run(() => api.markSeen([el.dataset.id]), '已忽略'); },
-  async ack(el) { await run(() => api.markSeen([el.dataset.id]), '已标为已读'); },
+  async refresh(el) {
+    el.classList.add('spin');
+    try {
+      await reload();
+      const r = parseRoute();
+      if (r.name === 'patent' && patent(r.id) && refreshDetailSoft(r.id)) updateTopbarNotices();
+      else render();
+      toast('已同步最新数据', 'ok');
+    } catch (e) { handleErr(e); }
+    finally { el.classList.remove('spin'); }
+  },
+  async dismiss(el) {
+    const pid = el.dataset.id;
+    await run(() => api.markSeen([pid]), '已忽略', { softDetail: parseRoute().name === 'patent' ? pid : null });
+  },
+  async ack(el) {
+    const pid = el.dataset.id;
+    await run(() => api.markSeen([pid]), '已标为已读', { softDetail: pid });
+  },
+  'home-tab'(el) { UI.homeTab = el.dataset.tab; render(); },
   'cm-filter'(el) { UI.cmPendingOnly = el.dataset.v === 'pending'; UI.moreComments = UI.cmPendingOnly; render(); },
   async 'dismiss-all'() {
     const ids = myNotices().map((n) => n.p.id);
     if (ids.length) await run(() => api.markSeen(ids), `已忽略 ${ids.length} 篇的新动态`);
   },
-  async logout() { await api.signOut(); S.loaded = false; S.me = null; UI.booted = false; location.hash = '#/'; renderLogin(); },
+  async logout() {
+    await api.signOut();
+    clearPreviewCache();
+    S.loaded = false; S.me = null; UI.booted = false;
+    location.hash = '#/';
+    renderLogin();
+  },
   'login-tab'(el) {
     UI.loginTab = el.dataset.tab;
     renderLogin();
@@ -1194,7 +1646,12 @@ const actions = {
   'change-pw': changePwForm,
   'rename-self': renameSelfForm,
   async 'reset-demo'() {
-    if (await confirmDialog('将清空本浏览器中的演示数据并恢复示例数据，确定？', '重置')) { api.resetDemo(); location.hash = '#/'; location.reload(); }
+    if (await confirmDialog('将清空本浏览器中的演示数据并恢复示例数据，确定？', '重置')) {
+      clearPreviewCache();
+      api.resetDemo();
+      location.hash = '#/';
+      location.reload();
+    }
   },
   'toggle-card'(el) {
     const id = el.dataset.id;
@@ -1206,28 +1663,79 @@ const actions = {
   'edit-patent'(el) { patentForm(patent(el.dataset.id)); },
   async 'del-patent'(el) {
     const p = patent(el.dataset.id);
-    if (!await confirmDialog(`删除「${p.title}」？其进展记录和 ${filesOf(p.id).length} 个文件也会一并删除，无法恢复。`)) return;
-    location.hash = `#/member/${p.owner_id}`;
-    await run(() => api.deletePatent(p.id, filesOf(p.id)), '已删除');
+    const fs = filesOf(p.id);
+    if (!await confirmDialog(`删除「${p.title}」？其进展记录和 ${fs.length} 个文件也会一并删除，无法恢复。`)) return;
+    const ownerId = p.owner_id;
+    const ok = await run(async () => {
+      await api.deletePatent(p.id, fs);
+      fs.forEach((f) => invalidatePreview(f.id));
+    }, '已删除');
+    if (ok) location.hash = `#/member/${ownerId}`;
+  },
+  'edit-event'(el) {
+    const ev = S.events.find((x) => x.id === el.dataset.id);
+    if (ev && patent(ev.patent_id)) editEventForm(ev, patent(ev.patent_id));
   },
   async 'del-event'(el) {
-    if (await confirmDialog('删除这条记录？')) await run(() => api.deleteEvent(el.dataset.id), '已删除');
+    const ev = S.events.find((x) => x.id === el.dataset.id);
+    if (ev && await confirmDialog('删除这条记录？')) {
+      await run(() => api.deleteEvent(ev.id), '已删除', { softDetail: ev.patent_id });
+    }
+  },
+  'clear-attach'(el) {
+    const form = el.closest('form');
+    const inp = form?.querySelector('[name=attach]');
+    const nameEl = form?.querySelector('[data-attach-name]');
+    if (inp) inp.value = '';
+    if (nameEl) nameEl.textContent = '';
+    el.hidden = true;
+  },
+  'edit-file-note'(el) {
+    const f = S.files.find((x) => x.id === el.dataset.id);
+    if (f) editFileNoteForm(f);
   },
   async 'del-file'(el) {
     const f = S.files.find((x) => x.id === el.dataset.id);
-    if (await confirmDialog(`删除文件「${f.name}」？`)) await run(() => api.deleteFile(f), '已删除');
+    if (f && await confirmDialog(`删除文件「${f.name}」？`)) {
+      await run(async () => {
+        await api.deleteFile(f);
+        invalidatePreview(f.id);
+      }, '已删除', { softDetail: f.patent_id });
+    }
   },
   async 'dl-file'(el) {
     const f = S.files.find((x) => x.id === el.dataset.id);
+    if (!f) return;
     try {
-      const url = await api.fileUrl(f);
+      const url = await api.fileUrl(f, true);
       const a = document.createElement('a');
       a.href = url; a.download = f.name; a.target = '_blank'; a.rel = 'noopener';
       document.body.appendChild(a); a.click(); a.remove();
     } catch (e) { handleErr(e); }
   },
+  async 'pv-open'(el) {
+    const f = S.files.find((x) => x.id === el.dataset.id);
+    if (!f) return;
+    try {
+      let url = await api.fileUrl(f, false);
+      if (url.startsWith('data:')) {
+        const blob = await api.fileBlob(f);
+        url = URL.createObjectURL(blob);
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      }
+      window.open(url, '_blank', 'noopener');
+    } catch (e) { handleErr(e); }
+  },
+  'pv-wide'(el) {
+    UI.widePv = !UI.widePv;
+    localStorage.setItem('pt_pv_wide', UI.widePv ? '1' : '0');
+    el.classList.toggle('active', UI.widePv);
+    el.title = UI.widePv ? '切换回左右分栏' : '切换为宽屏预览';
+    root.querySelector('[data-detail-grid]')?.classList.toggle('wide-pv', UI.widePv);
+  },
   'pv-file'(el) {
     const f = S.files.find((x) => x.id === el.dataset.id);
+    if (!f) return;
     UI.preview[f.patent_id] = f.id;
     const box = root.querySelector('.pv-box:not(.full)');
     if (!box) return render();
@@ -1242,6 +1750,7 @@ const actions = {
   },
   'pv-full'(el) {
     const f = S.files.find((x) => x.id === el.closest('[data-pv]').dataset.pv);
+    if (!f) return;
     openModal({
       title: '文件预览', wide: true, cls: 'xl',
       body: pvBoxHtml(f, true),
@@ -1250,8 +1759,10 @@ const actions = {
   },
   'pv-step'(el) {
     const box = el.closest('[data-pv]');
-    const cur = S.files.find((x) => x.id === box.dataset.pv);
+    const cur = S.files.find((x) => x.id === box?.dataset.pv);
+    if (!cur) return;
     const files = filesOf(cur.patent_id);
+    if (files.length < 2) return;
     const i = files.findIndex((x) => x.id === cur.id);
     const next = files[(i + +el.dataset.d + files.length) % files.length];
     if (!box.classList.contains('full')) {
@@ -1263,11 +1774,22 @@ const actions = {
   },
   'pv-zoom'(el) {
     const d = +el.dataset.d;
-    UI.zoom = d === 0 ? 1 : Math.min(2, Math.max(0.5, Math.round((UI.zoom + d * 0.1) * 10) / 10));
+    UI.zoom = d === 0 ? 1 : clamp(Math.round((UI.zoom + d * 0.1) * 10) / 10, 0.5, 2);
     localStorage.setItem('pt_pv_zoom', UI.zoom);
     document.querySelectorAll('.pv-body').forEach((b) => b.style.setProperty('--pvz', UI.zoom));
     document.querySelectorAll('.pv-zl').forEach((b) => { b.textContent = Math.round(UI.zoom * 100) + '%'; });
   },
+  'sort-all'(el) {
+    const key = el.dataset.sort;
+    if (F.sort === key) F.dir = -F.dir;
+    else { F.sort = key; F.dir = key === 'progress' || key === 'files' ? -1 : 1; }
+    render();
+  },
+  'clear-filters'() {
+    Object.assign(F, { q: '', owner: '', stage: '', kind: '', flag: '' });
+    render();
+  },
+  'export-csv': exportCsv,
   'del-member'(el) { deleteMemberForm(profile(el.dataset.id)); },
   'create-account'(el) { createAccountForm(el.dataset.roster); },
   'reset-pw'(el) { resetPwForm(profile(el.dataset.id)); },
@@ -1278,7 +1800,7 @@ const actions = {
   },
   'add-role': addRoleForm,
   async 'del-role'(el) {
-    const r = S.roles.find((x) => x.key === el.dataset.id);
+    const r = IDX.roles.get(el.dataset.id);
     if (await confirmDialog(`删除角色「${r.label}」？`)) await run(() => api.deleteRole(r.key), '已删除角色');
   },
   async 'check-service'(el) {
@@ -1294,15 +1816,28 @@ const actions = {
 root.addEventListener('click', (e) => {
   const a = e.target.closest('[data-action]');
   if (a) { e.preventDefault(); actions[a.dataset.action]?.(a, e); return; }
+  // 表格行点击：保留原生 <a> 的中键 / Ctrl 新标签打开能力
+  if (e.target.closest('a')) return;
   const tr = e.target.closest('tr[data-href]');
   if (tr) location.hash = tr.dataset.href;
 });
 document.addEventListener('click', (e) => {
-  // 弹窗里的按钮（全屏预览中的「加载预览」等）
   const a = e.target.closest('.overlay [data-action]');
   if (a) { e.preventDefault(); actions[a.dataset.action]?.(a, e); }
   if (!e.target.closest('.user-menu')) root.querySelectorAll('.user-menu .menu').forEach((m) => { m.hidden = true; });
   if (!e.target.closest('.bell-wrap') || e.target.closest('.nt-main')) root.querySelectorAll('.bell-menu').forEach((m) => { m.hidden = true; });
+});
+
+// 预览快捷键：左右方向键切换上一个 / 下一个文件
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) return;
+  const box = document.querySelector('.overlay [data-pv]') || root.querySelector('[data-pv]');
+  if (!box) return;
+  const stepBtn = box.querySelector(`[data-action=pv-step][data-d="${e.key === 'ArrowLeft' ? -1 : 1}"]`);
+  if (stepBtn) { e.preventDefault(); actions['pv-step'](stepBtn); }
 });
 
 root.addEventListener('input', (e) => {
@@ -1323,10 +1858,17 @@ root.addEventListener('change', async (e) => {
   if (t.closest('tr[data-roster]')) return saveRosterField(t);
   if (t.closest('tr[data-role]')) return saveRoleField(t);
   const c = t.dataset.change;
-  if (c === 'progress') await run(() => api.updatePatent(t.dataset.id, { progress: +t.value }), '进度已更新', true);
-  else if (c === 'stage') await run(() => api.updatePatent(t.dataset.id, { stage: t.value }), '阶段已更新', true);
+  if (c === 'progress') await run(() => api.updatePatent(t.dataset.id, { progress: +t.value }), '进度已更新', { refreshOnError: true, softDetail: t.dataset.id });
+  else if (c === 'stage') await run(() => api.updatePatent(t.dataset.id, { stage: t.value }), '阶段已更新', { refreshOnError: true, softDetail: t.dataset.id });
   else if (c === 'upload') { await uploadFiles(t.dataset.id, t.files); t.value = ''; }
-  else if (c === 'event-kind') {
+  else if (c === 'ev-attach') {
+    const form = t.closest('form');
+    const nameEl = form?.querySelector('[data-attach-name]');
+    const clr = form?.querySelector('[data-action=clear-attach]');
+    const f = t.files?.[0];
+    if (nameEl) nameEl.textContent = f ? `${f.name} (${fmtSize(f.size)})` : '';
+    if (clr) clr.hidden = !f;
+  } else if (c === 'event-kind') {
     const s = t.form.querySelector('[name=stage_sync]');
     if (s) s.value = EVENT_KINDS[t.value]?.stage || '';
   }
@@ -1392,24 +1934,51 @@ root.addEventListener('submit', async (e) => {
     const pid = f.dataset.id;
     const content = fd.get('content').trim();
     const ek = fd.get('kind');
-    if (!content && ek !== 'submit') return toast('请填写内容', 'error');
+    const attachInput = f.querySelector('[name=attach]');
+    const attachFile = attachInput?.files?.[0] || null;
+    if (!content && ek !== 'submit' && !attachFile) return toast('请填写内容或附带文件', 'error');
+    if (attachFile && attachFile.size > cfg.MAX_FILE_MB * 1024 * 1024) {
+      return toast(`附件超过 ${cfg.MAX_FILE_MB} MB 限制`, 'error');
+    }
     const stage = fd.get('stage_sync');
     busy(btn, true, '提交中…');
-    await run(async () => {
-      await api.addEvent({ patent_id: pid, kind: ek, content, happened_on: fd.get('happened_on') || today() });
+    const ok = await run(async () => {
+      if (attachFile) {
+        const saved = await api.uploadFile(pid, attachFile, content.slice(0, 60) || (EVENT_KINDS[ek]?.label || '附件'));
+        if (saved?.id && previewKind(attachFile.name)) UI.preview[pid] = saved.id;
+      }
+      await api.addEvent({
+        patent_id: pid,
+        kind: ek,
+        content: content || (attachFile ? `上传附件：${attachFile.name}` : ''),
+        happened_on: fd.get('happened_on') || today(),
+      });
       if (stage && patent(pid).stage !== stage) await api.updatePatent(pid, { stage });
-    }, canEdit(patent(pid)) ? '已添加记录' : '意见已提交，已同步到撰写人的进展记录');
+    }, patent(pid).owner_id === S.me.id ? '已添加记录' : '意见已提交，已同步到撰写人的进展记录', { softDetail: pid });
+    busy(btn, false);
+    if (ok) {
+      f.querySelector('[name=content]').value = '';
+      if (attachInput) attachInput.value = '';
+      const nameEl = f.querySelector('[data-attach-name]');
+      const clr = f.querySelector('[data-action=clear-attach]');
+      if (nameEl) nameEl.textContent = '';
+      if (clr) clr.hidden = true;
+    }
   }
 
   if (kind === 'roster-add') {
     const name = fd.get('name').trim();
     if (!name) return;
     if (S.roster.some((r) => r.name.toLowerCase() === name.toLowerCase())) return toast('名单里已有同名记录', 'error');
+    busy(btn, true, '添加中…');
     await run(() => api.addRoster({ name, aliases: parseAliases(fd.get('aliases')), role: fd.get('role') }), `已把 ${name} 加入名单`);
+    busy(btn, false);
   }
 
   if (kind === 'settings') {
+    busy(btn, true, '保存中…');
     await run(() => api.setSetting('register_code', fd.get('register_code').trim()), '设置已保存');
+    busy(btn, false);
   }
 });
 

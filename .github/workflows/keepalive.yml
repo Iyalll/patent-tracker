@@ -17,5 +17,6 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
           if [ -z "$SUPABASE_URL" ]; then echo "未配置 SUPABASE_URL，跳过"; exit 0; fi
-          curl -fsS "$SUPABASE_URL/rest/v1/profiles?select=id&limit=1" \
-            -H "apikey: $SUPABASE_KEY" -o /dev/null -w "HTTP %{http_code}\n"
+          curl -fsS -X POST "$SUPABASE_URL/functions/v1/account" \
+            -H "apikey: $SUPABASE_KEY" -H "Content-Type: application/json" \
+            -d '{"action":"info"}' -o /dev/null -w "HTTP %{http_code}\n"

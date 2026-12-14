@@ -63,6 +63,11 @@ export const icon = {
   check: svg('<path d="m5 12.5 4.5 4.5L19 7"/>'),
   bell: svg('<path d="M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8"/><path d="M10.3 20a2 2 0 0 0 3.4 0"/>'),
   expand: svg('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>'),
+  refresh: svg('<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>'),
+  external: svg('<path d="M14 5h5v5"/><path d="M10 14 19 5"/><path d="M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/>'),
+  export: svg('<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/>'),
+  clock: svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+  wide: svg('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>'),
 };
 
 // ---------- toast ----------
@@ -82,7 +87,9 @@ export function toast(msg, type = 'info') {
 }
 
 // ---------- modal ----------
+let modalCount = 0;
 export function openModal({ title, body, wide = false, cls = '', onMount, onClose }) {
+  const prevFocus = document.activeElement;
   const ov = document.createElement('div');
   ov.className = 'overlay';
   ov.innerHTML = `
@@ -91,12 +98,19 @@ export function openModal({ title, body, wide = false, cls = '', onMount, onClos
       <div class="modal-body">${body}</div>
     </div>`;
   document.body.appendChild(ov);
+  modalCount++;
+  document.body.classList.add('modal-open');
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
     ov.remove();
     document.removeEventListener('keydown', onKey);
+    modalCount = Math.max(0, modalCount - 1);
+    if (!modalCount) document.body.classList.remove('modal-open');
+    if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+      try { prevFocus.focus(); } catch { /* ignore */ }
+    }
     onClose?.();
   };
   const onKey = (e) => { if (e.key === 'Escape') close(); };

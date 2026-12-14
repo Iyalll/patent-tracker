@@ -29,48 +29,89 @@ export function typeLabel(name) {
   return { text: (e || '文件').slice(0, 4).toUpperCase(), cls };
 }
 
-// ---------------- 缓存 ----------------
-const cache = new Map(); // key -> Promise<prepared data>
-const objectUrls = [];
-const objUrl = (blob) => { const u = URL.createObjectURL(blob); objectUrls.push(u); return u; };
+// ---------------- 缓存（LRU 上限，避免长时间浏览内存膨胀） ----------------
+const MAX_CACHE = 24;
+const cache = new Map(); // key -> { promise, urls: string[] }
+
+function trackUrl(urls, blob) {
+  const u = URL.createObjectURL(blob);
+  urls.push(u);
+  return u;
+}
+
+function revokeEntry(entry) {
+  if (!entry) return;
+  for (const u of entry.urls) {
+    try { URL.revokeObjectURL(u); } catch { /* ignore */ }
+  }
+  entry.urls.length = 0;
+}
 
 function load(key, producer) {
-  if (!cache.has(key)) cache.set(key, producer().catch((e) => { cache.delete(key); throw e; }));
-  return cache.get(key);
+  if (cache.has(key)) {
+    const existing = cache.get(key);
+    cache.delete(key);
+    cache.set(key, existing);
+    return existing.promise;
+  }
+  while (cache.size >= MAX_CACHE) {
+    const oldestKey = cache.keys().next().value;
+    revokeEntry(cache.get(oldestKey));
+    cache.delete(oldestKey);
+  }
+  const urls = [];
+  const entry = { urls, promise: null };
+  entry.promise = producer((blob) => trackUrl(urls, blob)).catch((e) => {
+    revokeEntry(entry);
+    if (cache.get(key) === entry) cache.delete(key);
+    throw e;
+  });
+  cache.set(key, entry);
+  return entry.promise;
+}
+
+export function invalidatePreview(keyPrefix) {
+  for (const [k, entry] of [...cache.entries()]) {
+    if (k === keyPrefix || k.startsWith(`${keyPrefix}::`)) {
+      revokeEntry(entry);
+      cache.delete(k);
+    }
+  }
 }
 
 export function clearPreviewCache() {
-  objectUrls.splice(0).forEach((u) => URL.revokeObjectURL(u));
+  for (const entry of cache.values()) revokeEntry(entry);
   cache.clear();
 }
 
 // ---------------- 对外入口 ----------------
 // getBlob: async () => Blob
-export function buildPreview(file, getBlob) {
-  return previewOf(file.name, file.id, getBlob);
+export function buildPreview(file, getBlob, opts = {}) {
+  return previewOf(file.name, file.id, getBlob, opts);
 }
 
-async function previewOf(name, key, getBlob) {
+async function previewOf(name, key, getBlob, opts = {}) {
   const kind = previewKind(name);
+  opts.onKind?.(kind);
   if (!kind) return msg('该格式暂不支持在线预览，请下载后查看', '支持 PDF、Word（.docx / .doc）、压缩包（.zip）、图片、文本');
-  const data = await load(key, async () => prepare(kind, name, await getBlob()));
-  return view(data, name, key);
+  const data = await load(key, async (makeUrl) => prepare(kind, name, await getBlob(), makeUrl));
+  return view(data, name, key, opts);
 }
 
-async function prepare(kind, name, blob) {
+async function prepare(kind, name, blob, makeUrl) {
   if (kind === 'image' || kind === 'pdf') {
-    return { kind, url: objUrl(new Blob([blob], { type: MIME[extOf(name)] || blob.type })) };
+    return { kind, url: makeUrl(new Blob([blob], { type: MIME[extOf(name)] || blob.type })) };
   }
   if (kind === 'text') return { kind, text: decodeText(new Uint8Array(await blob.arrayBuffer())) };
   const buf = await blob.arrayBuffer();
   const head = new Uint8Array(buf, 0, Math.min(8, buf.byteLength));
   const isZip = head[0] === 0x50 && head[1] === 0x4b;
   if (kind === 'zip') return { kind, zip: readZip(buf) };
-  if (kind === 'docx' || isZip) return { kind: 'docx', node: await renderDocx(buf) };   // 改了扩展名的 docx 也能看
+  if (kind === 'docx' || isZip) return { kind: 'docx', node: await renderDocx(buf, makeUrl) };   // 改了扩展名的 docx 也能看
   return { kind: 'doc', node: renderDoc(buf) };
 }
 
-function view(data, name, key) {
+function view(data, name, key, opts = {}) {
   switch (data.kind) {
     case 'image': {
       const img = document.createElement('img');
@@ -87,9 +128,26 @@ function view(data, name, key) {
       pre.className = 'pv-text pv-zoomable'; pre.textContent = data.text;
       return pre;
     }
-    case 'zip': return zipView(data.zip, key);
-    default: return data.node.cloneNode(true);
+    case 'zip': return zipView(data.zip, key, opts);
+    default: {
+      const cloned = data.node.cloneNode(true);
+      wireDocxInteractions(cloned);
+      return cloned;
+    }
   }
+}
+
+function wireDocxInteractions(root) {
+  root.querySelectorAll('[data-cm-jump]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = root.querySelector(`[data-cm-card="${btn.dataset.cmJump}"]`);
+      if (!target) return;
+      target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      target.classList.remove('flash');
+      void target.offsetWidth;
+      target.classList.add('flash');
+    });
+  });
 }
 
 function el(tag, cls, text) {
@@ -135,6 +193,7 @@ function readZip(buf) {
   if (eocd < 0) throw new Error('不是有效的 zip 文件（rar / 7z 暂不支持）');
   const n = dv.getUint16(eocd + 10, true);
   let p = dv.getUint32(eocd + 16, true);
+  if (n === 0xffff || p === 0xffffffff) throw new Error('暂不支持 Zip64 压缩包预览，请下载后查看');
   const utf8 = new TextDecoder('utf-8');
   let gbk;
   try { gbk = new TextDecoder('gbk'); } catch { gbk = utf8; }
@@ -149,6 +208,7 @@ function readZip(buf) {
     const xl = dv.getUint16(p + 30, true);
     const cl = dv.getUint16(p + 32, true);
     const off = dv.getUint32(p + 42, true);
+    if (p + 46 + nl > u8.length) break;
     const raw = u8.subarray(p + 46, p + 46 + nl);
     // bit 11 = UTF-8 文件名；否则 Windows 压缩软件一般是 GBK
     const name = ((flags & 0x800) ? utf8 : gbk).decode(raw).replace(/\\/g, '/');
@@ -158,11 +218,14 @@ function readZip(buf) {
   return {
     entries,
     async get(name) {
-      const e = entries.find((x) => x.name === name);
+      const clean = name.replace(/^\//, '');
+      const e = entries.find((x) => x.name === clean) || entries.find((x) => x.name.toLowerCase() === clean.toLowerCase());
       if (!e) return null;
       if (e.flags & 1) throw new Error('压缩包已加密，无法预览');
-      if (e.csize === 0xffffffff) throw new Error('文件过大（zip64），请下载后查看');
+      if (e.csize === 0xffffffff || e.off === 0xffffffff) throw new Error('文件过大（zip64），请下载后查看');
+      if (e.off + 30 > u8.length) throw new Error('压缩包文件头损坏，请下载后查看');
       const start = e.off + 30 + dv.getUint16(e.off + 26, true) + dv.getUint16(e.off + 28, true);
+      if (start + e.csize > u8.length) throw new Error('压缩包数据不完整，请下载后查看');
       const data = u8.subarray(start, start + e.csize);
       if (e.method === 0) return data;
       if (e.method === 8) return inflateRaw(data);
@@ -171,27 +234,48 @@ function readZip(buf) {
   };
 }
 
-function zipView(zip, key) {
+function zipView(zip, key, opts = {}) {
   const files = zip.entries.filter((e) => !e.dir && !/(^|\/)(__MACOSX\/|\.|~\$)/.test(e.name));
   if (!files.length) return msg('压缩包是空的');
   const box = el('div', 'pv-zip');
   const list = el('div', 'pv-zip-list');
   const pane = el('div', 'pv-zip-pane');
   list.appendChild(el('div', 'pv-zip-head', `压缩包内 ${files.length} 个文件`));
-  const btns = [];
-  const pick = async (e, btn) => {
-    btns.forEach((b) => b.classList.toggle('on', b === btn));
-    if (!previewKind(e.name)) { pane.replaceChildren(msg('该格式暂不支持在线预览', e.name)); return; }
+  const rows = [];
+  const pick = async (e, row) => {
+    rows.forEach((r) => r.classList.toggle('on', r === row));
+    const subKind = previewKind(e.name);
+    opts.onKind?.(subKind);
+    if (!subKind) { pane.replaceChildren(msg('该格式暂不支持在线预览', e.name)); return; }
     pane.replaceChildren(msg('加载预览…'));
     try {
-      const node = await previewOf(e.name, `${key}::${e.name}`, async () => new Blob([await zip.get(e.name)]));
-      if (btn.classList.contains('on')) pane.replaceChildren(node);
+      const node = await previewOf(e.name, `${key}::${e.name}`, async () => new Blob([await zip.get(e.name)]), opts);
+      if (row.classList.contains('on')) pane.replaceChildren(node);
     } catch (err) {
-      if (btn.classList.contains('on')) pane.replaceChildren(msg('无法预览：' + (err.message || err)));
+      if (row.classList.contains('on')) pane.replaceChildren(msg('无法预览：' + (err.message || err)));
+    }
+  };
+  const downloadEntry = async (e, dlBtn) => {
+    dlBtn.disabled = true;
+    try {
+      const bytes = await zip.get(e.name);
+      const u = URL.createObjectURL(new Blob([bytes], { type: MIME[extOf(e.name)] || 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = u;
+      a.download = e.name.split('/').pop() || 'file';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(u), 2000);
+    } catch (err) {
+      pane.replaceChildren(msg('提取失败：' + (err.message || err)));
+    } finally {
+      dlBtn.disabled = false;
     }
   };
   for (const e of files) {
-    const btn = el('button', 'pv-zip-item' + (previewKind(e.name) ? '' : ' dim'));
+    const row = el('div', 'pv-zip-row' + (previewKind(e.name) ? '' : ' dim'));
+    const btn = el('button', 'pv-zip-item');
     btn.type = 'button';
     const t = typeLabel(e.name);
     btn.appendChild(el('span', 'ftype ' + t.cls, t.text));
@@ -202,17 +286,25 @@ function zipView(zip, key) {
     btn.appendChild(main);
     btn.appendChild(el('span', 'pv-zip-size', fmtSize(e.usize)));
     btn.title = e.name;
-    btn.addEventListener('click', () => pick(e, btn));
-    btns.push(btn);
-    list.appendChild(btn);
+    btn.addEventListener('click', () => pick(e, row));
+
+    const dl = el('button', 'icon-btn pv-zip-dl', '↓');
+    dl.type = 'button';
+    dl.title = '提取并下载此文件';
+    dl.setAttribute('aria-label', '下载 ' + e.name);
+    dl.addEventListener('click', (ev) => { ev.stopPropagation(); downloadEntry(e, dl); });
+
+    row.append(btn, dl);
+    rows.push(row);
+    list.appendChild(row);
   }
   box.append(list, pane);
   // 默认打开第一份文档（优先 Word / PDF）
   const order = ['docx', 'doc', 'pdf', 'image', 'text', 'zip'];
   let first = -1;
   for (const k of order) { first = files.findIndex((e) => previewKind(e.name) === k); if (first >= 0) break; }
-  if (first >= 0) pick(files[first], btns[first]);
-  else pane.replaceChildren(msg('压缩包里没有可预览的文件', '点击左侧文件名查看'));
+  if (first >= 0) pick(files[first], rows[first]);
+  else pane.replaceChildren(msg('压缩包里没有可预览的文件', '可点击右侧 ↓ 单独提取下载'));
   return box;
 }
 
@@ -232,7 +324,18 @@ const find = (n, name) => {
   return out;
 };
 
-async function renderDocx(buf) {
+function resolveZipPath(baseDir, target) {
+  if (target.startsWith('/')) return target.slice(1);
+  const stack = baseDir ? baseDir.split('/').filter(Boolean) : [];
+  for (const seg of target.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') stack.pop();
+    else stack.push(seg);
+  }
+  return stack.join('/');
+}
+
+async function renderDocx(buf, makeUrl) {
   const zip = readZip(buf);
   const docXml = await zip.get('word/document.xml');
   if (!docXml) throw new Error('文件里没有正文（word/document.xml）');
@@ -243,17 +346,34 @@ async function renderDocx(buf) {
   const relXml = await zip.get('word/_rels/document.xml.rels');
   if (relXml) for (const r of find(parse(relXml), 'Relationship')) rels[r.getAttribute('Id')] = r.getAttribute('Target');
 
+  // 解析 Word 批注（word/comments.xml）
+  const commentsMap = new Map();
+  const cmXml = await zip.get('word/comments.xml');
+  if (cmXml) {
+    for (const cm of find(parse(cmXml), 'comment')) {
+      const id = attr(cm, 'id');
+      if (id == null) continue;
+      const author = attr(cm, 'author') || '批注';
+      const date = (attr(cm, 'date') || '').slice(0, 10);
+      const text = find(cm, 'p').map((p) => find(p, 't').map((t) => t.textContent).join('')).join('\n').trim();
+      if (text) commentsMap.set(id, { id, author, date, text, num: 0 });
+    }
+  }
+  const usedComments = [];
+  let hasRevisions = false;
+  const activeCommentIds = new Set();
+
   const imgCache = {};
   async function image(rid) {
     const target = rels[rid];
-    if (!target) return null;
+    if (!target || /^https?:\/\//i.test(target)) return null;
     if (imgCache[target] !== undefined) return imgCache[target];
-    const path = target.startsWith('/') ? target.slice(1) : 'word/' + target.replace(/^\.\//, '');
+    const path = resolveZipPath('word', target);
     const ext = extOf(path);
     let url = null;
     if (MIME[ext] && ext !== 'pdf') {
       const bytes = await zip.get(path);
-      if (bytes) url = objUrl(new Blob([bytes], { type: MIME[ext] }));
+      if (bytes) url = makeUrl(new Blob([bytes], { type: MIME[ext] }));
     }
     imgCache[target] = url;
     return url;
@@ -265,26 +385,45 @@ async function renderDocx(buf) {
   async function runs(container, parent) {
     for (const c of kids(parent)) {
       const n = ln(c);
-      if (n === 'r') {
+      if (n === 'commentRangeStart') {
+        const cid = attr(c, 'id');
+        if (cid && commentsMap.has(cid)) activeCommentIds.add(cid);
+      } else if (n === 'commentRangeEnd') {
+        const cid = attr(c, 'id');
+        if (cid) activeCommentIds.delete(cid);
+      } else if (n === 'r') {
         const rPr = child(c, 'rPr');
         const bold = rPr && child(rPr, 'b') && attr(child(rPr, 'b'), 'val') !== '0';
         const ital = rPr && child(rPr, 'i') && attr(child(rPr, 'i'), 'val') !== '0';
         const va = rPr && attr(child(rPr, 'vertAlign'), 'val');
+        const inComment = activeCommentIds.size > 0;
         for (const x of kids(c)) {
           const xn = ln(x);
-          if (xn === 't') {
+          if (xn === 't' || xn === 'delText') {
             let node = document.createTextNode(x.textContent);
-            if (bold || ital || va === 'superscript' || va === 'subscript') {
-              const tag = va === 'superscript' ? 'sup' : va === 'subscript' ? 'sub' : bold ? 'b' : 'i';
+            if (bold || ital || va === 'superscript' || va === 'subscript' || inComment) {
+              const tag = va === 'superscript' ? 'sup' : va === 'subscript' ? 'sub' : bold ? 'b' : ital ? 'i' : 'mark';
               const s = document.createElement(tag);
               if (bold && tag !== 'b') s.style.fontWeight = '600';
               if (ital) s.style.fontStyle = 'italic';
+              if (inComment) s.classList.add('pv-cm-mark');
               s.appendChild(node); node = s;
             }
             container.appendChild(node);
           } else if (xn === 'tab') container.appendChild(document.createTextNode(' '));
           else if (xn === 'br' || xn === 'cr') container.appendChild(document.createElement('br'));
-          else if (xn === 'drawing' || xn === 'pict' || xn === 'object') {
+          else if (xn === 'commentReference') {
+            const cid = attr(x, 'id');
+            const cm = cid ? commentsMap.get(cid) : null;
+            if (cm) {
+              if (!cm.num) { cm.num = usedComments.length + 1; usedComments.push(cm); }
+              const ref = el('button', 'pv-cm-ref', `[批注${cm.num}]`);
+              ref.type = 'button';
+              ref.dataset.cmJump = cm.id;
+              ref.title = `${cm.author}${cm.date ? ' ' + cm.date : ''}：${cm.text}`;
+              container.appendChild(ref);
+            }
+          } else if (xn === 'drawing' || xn === 'pict' || xn === 'object') {
             const blip = find(x, 'blip')[0] || find(x, 'imagedata')[0];
             const rid = blip && (attr(blip, 'embed') || attr(blip, 'id'));
             const url = rid ? await image(rid) : null;
@@ -295,7 +434,21 @@ async function renderDocx(buf) {
             } else container.appendChild(el('span', 'pv-ph', xn === 'object' ? '[对象/公式]' : '[图片]'));
           }
         }
-      } else if (['hyperlink', 'smartTag', 'ins', 'sdtContent', 'fldSimple'].includes(n)) {
+      } else if (n === 'ins') {
+        hasRevisions = true;
+        const ins = el('ins', 'pv-ins');
+        const au = attr(c, 'author'); const dt = (attr(c, 'date') || '').slice(0, 10);
+        if (au || dt) ins.title = `修订新增${au ? ' · ' + au : ''}${dt ? ' · ' + dt : ''}`;
+        await runs(ins, c);
+        if (ins.childNodes.length) container.appendChild(ins);
+      } else if (n === 'del') {
+        hasRevisions = true;
+        const del = el('del', 'pv-del');
+        const au = attr(c, 'author'); const dt = (attr(c, 'date') || '').slice(0, 10);
+        if (au || dt) del.title = `修订删除${au ? ' · ' + au : ''}${dt ? ' · ' + dt : ''}`;
+        await runs(del, c);
+        if (del.childNodes.length) container.appendChild(del);
+      } else if (['hyperlink', 'smartTag', 'sdtContent', 'fldSimple'].includes(n)) {
         await runs(container, c);
       } else if (n === 'sdt') {
         const sc = child(c, 'sdtContent');
@@ -349,6 +502,31 @@ async function renderDocx(buf) {
   }
 
   await block(body, root);
+  // 补上未被正文引用的孤立批注
+  for (const cm of commentsMap.values()) {
+    if (!cm.num) { cm.num = usedComments.length + 1; usedComments.push(cm); }
+  }
+  if (usedComments.length || hasRevisions) {
+    const bits = [];
+    if (usedComments.length) bits.push(`${usedComments.length} 条 Word 批注（点击行内 [批注] 可定位，文末汇总）`);
+    if (hasRevisions) bits.push('包含修订痕迹（绿底为新增，红线为删除）');
+    root.insertBefore(el('div', 'pv-note pv-rev-banner', bits.join(' · ')), root.firstChild);
+  }
+  if (usedComments.length) {
+    const sec = el('div', 'pv-comments');
+    sec.appendChild(el('div', 'pv-cm-title', `Word 文档批注（${usedComments.length}）`));
+    for (const cm of usedComments) {
+      const card = el('div', 'pv-cm-card');
+      card.dataset.cmCard = cm.id;
+      const head = el('div', 'pv-cm-head');
+      head.appendChild(el('span', 'pv-cm-num', `批注 ${cm.num}`));
+      head.appendChild(el('b', '', cm.author));
+      if (cm.date) head.appendChild(el('span', 'pv-cm-date', cm.date));
+      card.append(head, el('div', 'pv-cm-body', cm.text));
+      sec.appendChild(card);
+    }
+    root.appendChild(sec);
+  }
   if (!root.textContent.trim() && !root.querySelector('img')) root.appendChild(msg('文档没有可显示的文字内容'));
   return root;
 }
