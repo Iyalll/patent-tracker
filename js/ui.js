@@ -17,7 +17,8 @@ export function relTime(ts) {
   if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
   if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
   if (s < 86400 * 30) return `${Math.floor(s / 86400)} 天前`;
-  return fmtDate(ts);
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 export function fmtSize(n) {
@@ -118,7 +119,7 @@ export function openModal({ title, body, wide = false, cls = '', onMount, onClos
   ov.addEventListener('mousedown', (e) => { if (e.target === ov) close(); });
   ov.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', close));
   const first = ov.querySelector('input,textarea,select');
-  if (first) setTimeout(() => first.focus(), 30);
+  if (first) setTimeout(() => { if (!ov.contains(document.activeElement)) first.focus(); }, 30);   // 已经在填别的格子就不抢光标
   onMount?.(ov.querySelector('.modal'), close);
   return { el: ov, close };
 }

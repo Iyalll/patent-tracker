@@ -1,30 +1,31 @@
 // =====================================================================
-//  Supabase Edge Function: account
+//  Supabase Edge Function: account（v3）
 //  负责所有「需要管理员密钥」的账号操作（密钥只存在 Supabase 服务器上，不会出现在网页里）：
-//    info       （公开）是否需要注册码
-//    check      （公开）姓名 / 别名是否在名单中、是否已注册
-//    register   （公开）名单内的人自助注册：姓名 + 用户名 + 密码（+ 注册码）
-//    resolve    （公开）登录时输入中文姓名 / 别名 → 换成用户名
-//    create     （管理员）直接创建账号，姓名不在名单中会自动加入名单
-//    reset      （管理员）重置某个成员的密码
+//    info       （公开）是否需要注册码、服务版本
+//    check      （公开）姓名 / 别名能不能注册；设了注册码时必须先给对注册码才回答，防止外人试出名单
+//    register   （公开）名单内的课题组成员自助注册：姓名 + 用户名 + 密码（+ 注册码）
+//    login      （公开）用姓名 / 别名登录：解析和验证都在服务端完成，不对外返回用户名
+//    create     （管理员）直接创建账号，姓名不在名单中会自动加入名单；代理机构的账号只能走这里
+//    reset      （管理员）重置某个成员的密码，并踢出该账号已有的登录
 //
-//  部署：Supabase 控制台 → Edge Functions → Deploy a new function → Via Editor
-//        函数名填 account，粘贴本文件全部内容 → Deploy
+//  部署：Supabase 控制台 → Edge Functions → account → Code，用本文件全部内容替换 → Deploy
+//        （第一次部署：Deploy a new function → Via Editor，函数名填 account）
 //        然后在该函数的 Details/Settings 里关闭「Verify JWT / Enforce JWT verification」
 //        （函数内部会自行校验管理员身份）
-//  如果 config.js 里的 EMAIL_DOMAIN 不是 team.local，需要在 Edge Functions → Secrets
-//  里添加同名密钥 EMAIL_DOMAIN。
+//  注意：先在 SQL Editor 里运行最新的 supabase/schema.sql，再部署本文件。
+//
+//  可选的 Secrets（Edge Functions → Secrets）：
+//    EMAIL_DOMAIN      config.js 里的 EMAIL_DOMAIN 不是 team.local 时必填，保持一致
+//    ALLOWED_ORIGINS   只允许哪些网站调用，多个用逗号分隔，例如 https://xxx.github.io（不带结尾斜杠和路径）
 // =====================================================================
 
+const VERSION = 3;
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? Deno.env.get('SERVICE_ROLE_KEY') ?? '';
 const EMAIL_DOMAIN = Deno.env.get('EMAIL_DOMAIN') ?? 'team.local';
+const ALLOWED_ORIGINS = (Deno.env.get('ALLOWED_ORIGINS') ?? '').split(',').map((s) => s.trim().replace(/\/+$/, '')).filter(Boolean);
 
-const CORS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-};
+const BAD_LOGIN = '用户名或密码错误';
 
 class Fail extends Error {
   status: number;
@@ -34,12 +35,19 @@ class Fail extends Error {
   }
 }
 
-const json = (data: unknown, status = 200) =>
-  new Response(JSON.stringify(data), { status, headers: { ...CORS, 'Content-Type': 'application/json' } });
+function corsHeaders(req: Request): Record<string, string> {
+  const origin = req.headers.get('Origin') ?? '';
+  return {
+    'Access-Control-Allow-Origin': !ALLOWED_ORIGINS.length ? '*' : ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0],
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    Vary: 'Origin',
+  };
+}
 
 function adminHeaders(extra: Record<string, string> = {}) {
   const h: Record<string, string> = { apikey: SERVICE_KEY, 'Content-Type': 'application/json', ...extra };
-  if (SERVICE_KEY.startsWith('eyJ')) h.Authorization = `Bearer ${SERVICE_KEY}`;
+  if (SERVICE_KEY.startsWith('eyJ') && !h.Authorization) h.Authorization = `Bearer ${SERVICE_KEY}`;
   return h;
 }
 
@@ -57,24 +65,40 @@ async function call(path: string, init: RequestInit = {}) {
   }
   return data;
 }
+const rpc = (name: string, args: Record<string, unknown>, headers: Record<string, string> = {}) =>
+  call(`/rest/v1/rpc/${name}`, { method: 'POST', headers, body: JSON.stringify(args) });
 
 const norm = (s: unknown) => String(s ?? '').trim().toLowerCase();
 const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// 轻量单实例滑动窗口限流（防止公开接口被无限制枚举 / 爆破）
-const rateHits = new Map<string, number[]>();
-function rateLimit(req: Request, bucket: string, max: number, windowMs = 60_000) {
-  const ip = req.headers.get('x-forwarded-for')?.split(',')[0].trim() || req.headers.get('cf-connecting-ip') || 'unknown';
-  const key = `${bucket}:${ip}`;
+// ---------- 限流 ----------
+// 计数放在数据库里，函数重启、多实例都有效；数据库没升级时退回到内存计数。
+// 除了按 IP，还按「被尝试的名字」和总量限制，这两项和来源地址无关，伪造请求头绕不过去
+const memoryHits = new Map<string, number[]>();
+function memoryLimit(bucket: string, max: number, windowSec: number) {
   const now = Date.now();
-  const list = (rateHits.get(key) ?? []).filter((t) => now - t < windowMs);
-  if (list.length >= max) throw new Fail('请求过于频繁，请稍后再试', 429);
+  const list = (memoryHits.get(bucket) ?? []).filter((t) => now - t < windowSec * 1000);
+  if (list.length >= max) return false;
   list.push(now);
-  rateHits.set(key, list);
-  if (rateHits.size > 500) {
-    for (const [k, v] of rateHits) if (!v.length || now - v[v.length - 1] >= windowMs) rateHits.delete(k);
+  memoryHits.set(bucket, list);
+  if (memoryHits.size > 500) memoryHits.delete(memoryHits.keys().next().value as string);
+  return true;
+}
+async function limit(bucket: string, max: number, windowSec: number) {
+  let ok: boolean;
+  try {
+    ok = (await rpc('hit_rate_limit', { p_bucket: bucket, p_max: max, p_window: windowSec })) !== false;
+  } catch {
+    ok = memoryLimit(bucket, max, windowSec);
   }
+  if (!ok) throw new Fail('尝试次数过多，请稍后再试', 429);
+}
+function clientIp(req: Request) {
+  return req.headers.get('cf-connecting-ip')?.trim()
+    || req.headers.get('x-real-ip')?.trim()
+    || req.headers.get('x-forwarded-for')?.split(',')[0].trim()
+    || 'unknown';
 }
 
 function safeEqual(a: string, b: string) {
@@ -86,29 +110,38 @@ function safeEqual(a: string, b: string) {
   return diff === 0;
 }
 
-type Roster = { id: string; name: string; aliases: string[]; role: string; user_id: string | null };
+// ---------- 名单 ----------
+type Roster = {
+  id: string; name: string; aliases: string[]; role: string;
+  user_id: string | null; agency_id: string | null; locked: boolean;
+};
+const ROSTER_COLS = 'id,name,aliases,role,user_id,agency_id,locked';
 
-async function findRoster(name: string): Promise<Roster[]> {
-  const all: Roster[] = await call('/rest/v1/roster?select=id,name,aliases,role,user_id');
+async function findRoster(name: unknown): Promise<Roster[]> {
   const n = norm(name);
+  if (!n) return [];
+  const all: Roster[] = await call(`/rest/v1/roster?select=${ROSTER_COLS}`);
   return all.filter((r) => norm(r.name) === n || (r.aliases ?? []).some((a) => norm(a) === n));
 }
 
 async function registerCode(): Promise<string> {
   const rows = await call('/rest/v1/app_settings?select=value&key=eq.register_code');
-  return rows?.[0]?.value ?? '';
+  return String(rows?.[0]?.value ?? '').trim();
 }
 
-async function callerIsManager(req: Request): Promise<boolean> {
+// 用调用者自己的令牌去问数据库「我是谁」：停用、被踢出、没有管理权限的一律不通过
+async function requireManager(req: Request) {
   const token = (req.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '');
-  if (!token || token.startsWith('sb_')) return false;
-  const r = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-    headers: { apikey: SERVICE_KEY, Authorization: `Bearer ${token}` },
-  });
-  if (!r.ok) return false;
-  const user = await r.json();
-  const rows = await call(`/rest/v1/profiles?select=role,roles(can_manage)&id=eq.${user.id}`);
-  return !!rows?.[0]?.roles?.can_manage;
+  if (!token || token.startsWith('sb_')) throw new Fail('请先登录', 401);
+  let me: any;
+  try {
+    me = await rpc('whoami', {}, { Authorization: `Bearer ${token}` });
+  } catch (e) {
+    if ((e as Fail).status === 401) throw new Fail('登录已过期，请重新登录', 401);
+    if ((e as Fail).status === 404) throw new Fail('数据库还是旧版，请先在 Supabase 的 SQL Editor 运行最新的 schema.sql', 409);
+    throw e;
+  }
+  if (!me?.can_manage) throw new Fail('只有管理员可以执行此操作', 403);
 }
 
 function checkUsername(username: string) {
@@ -118,7 +151,7 @@ function checkPassword(pw: unknown) {
   if (typeof pw !== 'string' || pw.length < 6) throw new Fail('密码至少 6 位');
 }
 
-async function createUser(username: string, password: string, name: string, rosterId: string) {
+async function createUser(username: string, password: string, name: string, rosterId: string, byAdmin: boolean) {
   try {
     return await call('/auth/v1/admin/users', {
       method: 'POST',
@@ -126,43 +159,78 @@ async function createUser(username: string, password: string, name: string, rost
         email: `${username}@${EMAIL_DOMAIN}`,
         password,
         email_confirm: true,
-        user_metadata: { name, roster_id: rosterId },
+        user_metadata: { name, roster_id: rosterId, by_admin: byAdmin },
       }),
     });
   } catch (e) {
-    if (/already|exists|registered/i.test((e as Error).message)) throw new Fail('该用户名已被占用，请换一个');
+    const msg = (e as Error).message;
+    if (/already|exists|registered/i.test(msg)) throw new Fail('该用户名已被占用，请换一个');
+    if (/database error/i.test(msg)) throw new Fail('创建失败：这条名单记录可能刚刚被注册或锁定，请刷新后重试', 409);
     throw e;
   }
 }
 
 async function handle(req: Request, body: any) {
   const action = body?.action;
+  const ip = clientIp(req);
 
   if (action === 'info') {
-    return { code_required: (await registerCode()) !== '' };
+    return { code_required: (await registerCode()) !== '', version: VERSION };
   }
 
   if (action === 'check') {
-    rateLimit(req, 'check', 20);
+    await limit(`check:ip:${ip}`, 20, 60);
+    await limit('check:all', 200, 300);
+    const code = await registerCode();
+    if (code && !safeEqual(String(body.code ?? '').trim(), code)) return { status: 'need_code' };
     const hits = await findRoster(body.name);
     if (!hits.length) return { status: 'not_found' };
     if (hits.length > 1) return { status: 'ambiguous' };
-    return { status: hits[0].user_id ? 'taken' : 'ok', name: hits[0].name };
+    if (hits[0].user_id) return { status: 'taken', name: hits[0].name };
+    if (hits[0].locked || hits[0].agency_id) return { status: 'admin_only' };
+    return { status: 'ok', name: hits[0].name };
   }
 
-  if (action === 'resolve') {
-    rateLimit(req, 'resolve', 20);
-    const login = String(body.login ?? '').trim();
-    const hits = await findRoster(login);
-    if (hits.length === 1 && hits[0].user_id) {
-      const rows = await call(`/rest/v1/profiles?select=username&id=eq.${hits[0].user_id}`);
-      if (rows?.[0]?.username) return { username: rows[0].username };
+  if (action === 'login') {
+    const started = Date.now();
+    const login = norm(body.login);
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!login || !password || login.length > 64 || password.length > 256) throw new Fail(BAD_LOGIN);
+    await limit(`login:ip:${ip}`, 30, 60);
+    await limit(`login:name:${login}`, 10, 600);
+    await limit('login:all', 300, 300);
+    const username: string | null = await rpc('resolve_login', { p_login: login });
+    let session: any = null;
+    if (username) {
+      const r = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+        method: 'POST',
+        // Sb-Forwarded-For：在控制台 Authentication → Rate Limits 打开 IP address forwarding 后，按真实来源限流；没打开时会被忽略
+        headers: { apikey: SERVICE_KEY, 'Content-Type': 'application/json', ...(ip === 'unknown' ? {} : { 'Sb-Forwarded-For': ip }) },
+        body: JSON.stringify({ email: `${username}@${EMAIL_DOMAIN}`, password }),
+      });
+      const d: any = await r.json().catch(() => null);
+      if (r.ok && d?.access_token) session = d;
+      else if (r.status === 429) throw new Fail('尝试次数过多，请稍后再试', 429);
+      else if (r.status >= 500) throw new Fail('登录服务暂时不可用，请稍后再试', 502);
     }
-    throw new Fail('找不到该姓名对应的账号，请改用用户名登录', 404);
+    if (!session) {
+      // 名字不存在和密码错误的回答、耗时都一样，看不出名单里有没有这个人
+      await new Promise((done) => setTimeout(done, Math.max(0, 1000 - (Date.now() - started))));
+      throw new Fail(BAD_LOGIN);
+    }
+    return {
+      access_token: session.access_token, refresh_token: session.refresh_token,
+      expires_in: session.expires_in, expires_at: session.expires_at,
+      user: { id: session.user.id, email: session.user.email },
+    };
   }
+
+  // 旧版网页会先来换用户名再登录；现在不再对外返回用户名
+  if (action === 'resolve') throw new Fail('网页版本过旧，请按 Ctrl + F5 刷新页面后再登录', 410);
 
   if (action === 'register') {
-    rateLimit(req, 'register', 10);
+    await limit(`register:ip:${ip}`, 10, 60);
+    await limit('register:all', 60, 300);
     const username = norm(body.username);
     checkUsername(username);
     checkPassword(body.password);
@@ -172,62 +240,74 @@ async function handle(req: Request, body: any) {
     if (!hits.length) throw new Fail('名单中没有这个姓名，请联系管理员添加');
     if (hits.length > 1) throw new Fail('这个姓名匹配到多条名单记录，请联系管理员');
     if (hits[0].user_id) throw new Fail('这个姓名已经注册过账号；忘记密码请联系管理员重置');
-    await createUser(username, body.password, hits[0].name, hits[0].id);
+    if (hits[0].locked || hits[0].agency_id) throw new Fail('这个姓名不能自助注册，请联系管理员开通账号');
+    await createUser(username, body.password, hits[0].name, hits[0].id, false);
     return { ok: true, username };
   }
 
-  if (action === 'create' || action === 'reset') {
-    if (!(await callerIsManager(req))) throw new Fail('只有管理员可以执行此操作', 403);
+  if (action === 'reset') {
+    await requireManager(req);
+    checkPassword(body.password);
+    const uid = String(body.user_id ?? '');
+    if (!UUID_RE.test(uid)) throw new Fail('无效的 user_id');
+    await call(`/auth/v1/admin/users/${uid}`, { method: 'PUT', body: JSON.stringify({ password: body.password }) });
+    await rpc('revoke_user_sessions', { target: uid }).catch(() => {});   // 改密码时 Supabase 自己也会踢出旧登录，这里只是双保险
+    return { ok: true };
+  }
 
-    if (action === 'reset') {
-      checkPassword(body.password);
-      const uid = String(body.user_id ?? '');
-      if (!UUID_RE.test(uid)) throw new Fail('无效的 user_id');
-      await call(`/auth/v1/admin/users/${uid}`, {
-        method: 'PUT',
-        body: JSON.stringify({ password: body.password }),
-      });
-      // 重置密码后尽量踢出该账号已有会话（旧数据库未运行新版 schema.sql 时安全忽略）
-      await call('/rest/v1/rpc/revoke_user_sessions', {
-        method: 'POST',
-        body: JSON.stringify({ target: uid }),
-      }).catch(() => {});
-      return { ok: true };
-    }
-
+  if (action === 'create') {
+    await requireManager(req);
     const name = String(body.name ?? '').trim();
     if (!name) throw new Fail('请填写姓名');
     const username = norm(body.username);
     checkUsername(username);
     checkPassword(body.password);
-    const role = String(body.role ?? 'student');
+
+    const agencyId = body.agency_id ? String(body.agency_id) : null;
+    const role = agencyId ? 'agency' : String(body.role ?? 'student');
+    if (!agencyId && role === 'agency') throw new Fail('请选择归属的合作机构');
+    if (agencyId) {
+      if (!UUID_RE.test(agencyId)) throw new Fail('合作机构不存在');
+      const rows = await call(`/rest/v1/agencies?select=id,is_active&id=eq.${agencyId}`);
+      if (!rows?.[0]?.is_active) throw new Fail('合作机构不存在或已停用');
+    }
     const validRoles = await call(`/rest/v1/roles?select=key&key=eq.${encodeURIComponent(role)}`);
     if (!Array.isArray(validRoles) || !validRoles.length) throw new Fail('角色不存在');
     const aliases: string[] = Array.isArray(body.aliases) ? body.aliases.map((a: unknown) => String(a).trim()).filter(Boolean) : [];
 
-    let hits = await findRoster(name);
+    let hits: Roster[];
+    if (body.roster_id && UUID_RE.test(String(body.roster_id))) {
+      hits = await call(`/rest/v1/roster?select=${ROSTER_COLS}&id=eq.${body.roster_id}`);
+      if (!hits.length) throw new Fail('这条名单记录已经不存在，请刷新');
+    } else hits = await findRoster(name);
     if (hits.length > 1) throw new Fail('这个姓名匹配到多条名单记录，请先在名单里处理');
-    let entry = hits[0];
-    if (entry?.user_id) throw new Fail('这个姓名已经有账号了');
-    let createdRosterId: string | null = null;
-    const prevRole = entry?.role;
-    if (!entry) {
+    const prev = hits[0];
+    if (prev?.user_id) throw new Fail('这个姓名已经有账号了');
+
+    // 名单里已有这个人：更新身份、并入新填的别名、解除锁定；没有则新增。建号失败时恢复原状
+    let entry: Roster;
+    let undo: () => Promise<unknown>;
+    if (prev) {
+      const had = new Set((prev.aliases ?? []).map(norm));
+      const merged = [...(prev.aliases ?? []), ...aliases.filter((a) => !had.has(norm(a)) && norm(a) !== norm(prev.name))];
+      const patch = (row: Record<string, unknown>) =>
+        call(`/rest/v1/roster?id=eq.${prev.id}`, { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify(row) });
+      await patch({ role, agency_id: agencyId, aliases: merged, locked: false });
+      entry = prev;
+      undo = () => patch({ role: prev.role, agency_id: prev.agency_id, aliases: prev.aliases ?? [], locked: prev.locked });
+    } else {
       const rows = await call('/rest/v1/roster', {
         method: 'POST',
         headers: { Prefer: 'return=representation' },
-        body: JSON.stringify({ name, aliases, role }),
+        body: JSON.stringify({ name, aliases, role, agency_id: agencyId }),
       });
       entry = rows[0];
-      createdRosterId = entry.id;
-    } else if (entry.role !== role) {
-      await call(`/rest/v1/roster?id=eq.${entry.id}`, { method: 'PATCH', body: JSON.stringify({ role }) });
+      undo = () => call(`/rest/v1/roster?id=eq.${entry.id}`, { method: 'DELETE' });
     }
     try {
-      await createUser(username, body.password, entry.name, entry.id);
+      await createUser(username, body.password, entry.name, entry.id, true);
     } catch (e) {
-      // 建号失败时回滚刚刚新增或修改的名单记录
-      if (createdRosterId) await call(`/rest/v1/roster?id=eq.${createdRosterId}`, { method: 'DELETE' }).catch(() => {});
-      else if (prevRole && prevRole !== role) await call(`/rest/v1/roster?id=eq.${entry.id}`, { method: 'PATCH', body: JSON.stringify({ role: prevRole }) }).catch(() => {});
+      await undo().catch(() => {});
       throw e;
     }
     return { ok: true, username };
@@ -237,8 +317,13 @@ async function handle(req: Request, body: any) {
 }
 
 Deno.serve(async (req) => {
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
+  const cors = corsHeaders(req);
+  const json = (data: unknown, status = 200) =>
+    new Response(JSON.stringify(data), { status, headers: { ...cors, 'Content-Type': 'application/json' } });
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   if (req.method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+  const origin = req.headers.get('Origin');
+  if (ALLOWED_ORIGINS.length && origin && !ALLOWED_ORIGINS.includes(origin)) return json({ error: '不允许从这个网站调用' }, 403);
   if (!SERVICE_KEY) return json({ error: '函数缺少 SUPABASE_SERVICE_ROLE_KEY 环境变量' }, 500);
   try {
     const body = await req.json().catch(() => ({}));

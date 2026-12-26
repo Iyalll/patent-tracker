@@ -22,14 +22,18 @@ window.APP_CONFIG = {
   // 条目类型
   KINDS: ['发明专利', '实用新型', '软件著作权'],
 
-  // 阶段：顺序即流程顺序，颜色用于标签
+  // 阶段：顺序即流程顺序，颜色用于标签。名称可以随便改，程序靠 flag 判断含义：
+  //   mentor 等导师审 | agency 等专利中心审 | revise 退回撰写人修改 | filed 已受理、审查中 | oa 需要答辩 | done 已完成
+  //   只有 done 视为「已完成」并停止临期 / 逾期提醒；不需要特殊含义的阶段不写 flag
   STAGES: [
-    { name: '撰写中',         color: '#f08c00', bg: '#fff4e6' },   // 橙
-    { name: '导师审核',       color: '#7048e8', bg: '#f3f0ff' },   // 紫
-    { name: '交专利中心审核', color: '#212529', bg: '#e9ecef' },   // 黑
-    { name: '返回修改',       color: '#e03131', bg: '#fff5f5' },   // 红
-    { name: '已提交受理',     color: '#1c7ed6', bg: '#e7f5ff', done: true },   // 蓝；done: true = 视为「已完成」
-    { name: '已授权/登记',    color: '#2f9e44', bg: '#ebfbee', done: true },   // 绿
-    { name: '暂停',           color: '#adb5bd', bg: '#f1f3f5' },   // 灰
+    { name: '撰写中',         color: '#f08c00', bg: '#fff4e6' },                    // 橙
+    { name: '导师审核',       color: '#7048e8', bg: '#f3f0ff', flag: 'mentor' },    // 紫
+    { name: '交专利中心审核', color: '#212529', bg: '#e9ecef', flag: 'agency' },    // 黑
+    { name: '返回修改',       color: '#e03131', bg: '#fff5f5', flag: 'revise' },    // 红
+    { name: '已提交受理',     color: '#1c7ed6', bg: '#e7f5ff', flag: 'filed' },     // 蓝
+    { name: '实质审查',       color: '#0b7285', bg: '#e3f6f9', flag: 'filed' },     // 青
+    { name: 'OA 答辩',        color: '#7f5539', bg: '#f5ebe0', flag: 'oa' },        // 棕
+    { name: '已授权/登记',    color: '#2f9e44', bg: '#ebfbee', flag: 'done' },      // 绿
+    { name: '暂停',           color: '#adb5bd', bg: '#f1f3f5' },                    // 灰
   ],
 };

@@ -1,28 +1,43 @@
-import { api } from './api.js';
+// 引用后面的 ?v= 是版本号：改过 js / css 后，把全站的 v=3 统一加一，浏览器就不会把新旧文件混着用
+import { api } from './api.js?v=3';
+import { createLogic } from './logic.js?v=3';
 import {
   esc, fmtDate, fmtShort, today, relTime, fmtSize, avatar, avatarColor, icon,
   toast, openModal, confirmDialog, busy,
-} from './ui.js';
-import { buildPreview, previewKind, typeLabel, invalidatePreview, clearPreviewCache } from './preview.js';
-import { mountNetCanvases } from './bg-net.js';
+} from './ui.js?v=3';
+import { buildPreview, previewKind, opensInTab, safeBlob, typeLabel, invalidatePreview, clearPreviewCache } from './preview.js?v=3';
+import { mountNetCanvases } from './bg-net.js?v=3';
 
 const cfg = window.APP_CONFIG;
-const STAGES = cfg.STAGES;
-const KINDS = cfg.KINDS;
-const EVENT_KINDS = {
-  submit:   { label: '提交专利中心',   verb: '提交了专利中心',     cls: 'ev-submit',   stage: '交专利中心审核' },
-  feedback: { label: '专利中心意见',   verb: '提出了专利中心意见', cls: 'ev-feedback', stage: '返回修改' },
-  advisor:  { label: '老师批注',       verb: '进行了批注',         cls: 'ev-advisor',  stage: '' },
-  revise:   { label: '修改 / 新版本',  verb: '上传了新版本',       cls: 'ev-revise',   stage: '' },
-  note:     { label: '备注',           verb: '添加了备注',         cls: 'ev-note',     stage: '' },
+// 阶段的含义看 flag（见 config.js），名称随便改都不影响提醒、统计和筛选。
+// 旧版 config.js 没有 flag 时，按默认名称补上
+const FLAG_BY_NAME = {
+  导师审核: 'mentor', 交专利中心审核: 'agency', 返回修改: 'revise', 已提交受理: 'filed', 实质审查: 'filed', 'OA 答辩': 'oa', '已授权/登记': 'done',
 };
-const COMMENT_KINDS = ['feedback', 'advisor', 'note'];
-const SUBMITTED_STAGES = new Set(['交专利中心审核', '返回修改']);
+const STAGES = cfg.STAGES.map((s) => ({ ...s, flag: s.flag || (s.done ? 'done' : FLAG_BY_NAME[s.name] || '') }));
+const flagOfStage = (name) => STAGES.find((s) => s.name === name)?.flag || '';
+const flagOf = (p) => flagOfStage(p.stage);
+const stageByFlag = (flag) => (flag && STAGES.find((s) => s.flag === flag)?.name) || '';
+const SUBMITTED_FLAGS = ['agency', 'revise', 'filed', 'oa', 'done'];
+const KINDS = cfg.KINDS;
+
+const EVENT_KINDS = {
+  submit:   { label: '提交专利中心',   verb: '提交了专利中心',     cls: 'ev-submit',   flag: 'agency' },
+  feedback: { label: '专利中心意见',   verb: '提出了专利中心意见', cls: 'ev-feedback', flag: 'revise' },
+  advisor:  { label: '老师批注',       verb: '进行了批注',         cls: 'ev-advisor',  flag: '' },
+  revise:   { label: '修改 / 新版本',  verb: '上传了新版本',       cls: 'ev-revise',   flag: '' },
+  note:     { label: '备注',           verb: '添加了备注',         cls: 'ev-note',     flag: '' },
+};
+const SYSTEM_KINDS = {   // 由系统自动记录，不能手工添加
+  stage:  { label: '阶段变更', verb: '更新了阶段', cls: 'ev-system', flag: '' },
+  assign: { label: '分配变更', verb: '调整了分配', cls: 'ev-system', flag: '' },
+};
+const kindInfo = (k) => EVENT_KINDS[k] || SYSTEM_KINDS[k] || EVENT_KINDS.note;
 const PERMS = [
   ['can_own', '可撰写', '新建 / 修改 / 删除自己名下的条目，上报进度、上传文件'],
-  ['can_comment', '可审核', '对所有人的条目提出意见、批注、备注，上传批注文件；不能改别人的条目'],
-  ['can_edit_all', '可修改所有', '修改、删除所有人的条目，删除任何人的记录和文件'],
-  ['can_manage', '可管理', '管理账号（直接建号、重置密码）、人员名单、角色和注册设置'],
+  ['can_comment', '可审核', '对看得到的条目提出意见、批注、备注，上传批注文件；不能改别人的条目'],
+  ['can_edit_all', '可修改所有', '修改、删除所有人的条目，删除任何人的记录和文件，管理回收站'],
+  ['can_manage', '可管理', '管理账号（直接建号、重置密码、停用）、人员名单、合作机构、角色和设置'],
 ];
 const PREVIEW_AUTO_MB = 8;
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
@@ -31,52 +46,43 @@ const lsNum = (k, d, min, max) => {
   return Number.isFinite(v) ? clamp(v, min, max) : d;
 };
 
-const S = { me: null, roles: [], profiles: [], roster: [], settings: [], patents: [], events: [], files: [], marks: [], loaded: false };
+const S = {
+  me: null, who: null, roles: [], profiles: [], agencies: [], roster: [], settings: [],
+  patents: [], trash: [], events: [], files: [], marks: [], loaded: false,
+};
 const IDX = {
-  roles: new Map(), profiles: new Map(), patents: new Map(),
+  roles: new Map(), profiles: new Map(), agencies: new Map(), patents: new Map(),
   eventsByPatent: new Map(), filesByPatent: new Map(), patentsByOwner: new Map(), marks: new Map(),
 };
 const UI = {
-  expanded: new Set(), moreComments: false, cmPendingOnly: false, homeTab: null,
-  preview: {}, pvForce: new Set(), loginTab: 'login', regInfo: null, booted: false,
+  expanded: new Set(), moreComments: false, cmPendingOnly: false, homeTab: null, wsTab: null,
+  preview: {}, pvForce: new Set(), loginTab: 'login', loginMsg: '', regInfo: null, booted: false,
+  reply: {}, stagesSynced: '', sysSeen: new Set(),
   zoom: lsNum('pt_pv_zoom', 1, 0.5, 2),
   pvHeight: lsNum('pt_pv_height', 560, 260, 900),
   widePv: localStorage.getItem('pt_pv_wide') === '1',
   lastLoadAt: 0,
 };
-
-// 视为「已完成」的阶段：config.js 里 STAGES 带 done: true 的项；都没标时默认这两个
-const DONE_STAGES = STAGES.some((s) => s.done) ? STAGES.filter((s) => s.done).map((s) => s.name) : ['已提交受理', '已授权/登记'];
-const isDone = (p) => DONE_STAGES.includes(p.stage);
 const root = document.getElementById('app');
 document.title = cfg.APP_NAME;
 mountNetCanvases(document);
 
 // ======================= 数据索引与权限 =======================
+function group(list, key) {
+  const m = new Map();
+  for (const x of list) { if (!m.has(x[key])) m.set(x[key], []); m.get(x[key]).push(x); }
+  return m;
+}
 function rebuildIndex() {
-  IDX.roles.clear(); S.roles.forEach((r) => IDX.roles.set(r.key, r));
-  IDX.profiles.clear(); S.profiles.forEach((p) => IDX.profiles.set(p.id, p));
-  IDX.patents.clear(); IDX.patentsByOwner.clear();
-  for (const p of S.patents) {
-    IDX.patents.set(p.id, p);
-    let arr = IDX.patentsByOwner.get(p.owner_id);
-    if (!arr) { arr = []; IDX.patentsByOwner.set(p.owner_id, arr); }
-    arr.push(p);
-  }
-  IDX.eventsByPatent.clear();
-  for (const e of S.events) {
-    let arr = IDX.eventsByPatent.get(e.patent_id);
-    if (!arr) { arr = []; IDX.eventsByPatent.set(e.patent_id, arr); }
-    arr.push(e);
-  }
-  IDX.filesByPatent.clear();
-  for (const f of S.files) {
-    let arr = IDX.filesByPatent.get(f.patent_id);
-    if (!arr) { arr = []; IDX.filesByPatent.set(f.patent_id, arr); }
-    arr.push(f);
-  }
-  IDX.marks.clear();
-  for (const m of S.marks) IDX.marks.set(`${m.user_id}:${m.patent_id}`, m.seen_at);
+  IDX.roles = new Map(S.roles.map((r) => [r.key, r]));
+  IDX.profiles = new Map(S.profiles.map((p) => [p.id, p]));
+  IDX.agencies = new Map(S.agencies.map((a) => [a.id, a]));
+  IDX.patents = new Map(S.patents.map((p) => [p.id, p]));
+  IDX.patentsByOwner = group(S.patents, 'owner_id');
+  IDX.eventsByPatent = group(S.events, 'patent_id');
+  IDX.filesByPatent = group(S.files, 'patent_id');
+  IDX.marks = new Map(S.marks.map((m) => [`${m.user_id}:${m.patent_id}:${m.lane || ''}`, m.seen_at]));
+  logic.reset();
 }
 
 const profile = (id) => IDX.profiles.get(id);
@@ -86,31 +92,53 @@ const filesOf = (pid) => IDX.filesByPatent.get(pid) || [];
 const lastEvent = (pid, kind) => eventsOf(pid).find((e) => e.kind === kind);       // events 已按时间倒序
 const firstEvent = (pid, kind) => { const l = eventsOf(pid).filter((e) => e.kind === kind); return l[l.length - 1]; };
 const patentsOf = (uid) => IDX.patentsByOwner.get(uid) || [];
-const roleOf = (p) => IDX.roles.get(p?.role) || { label: p?.role || '—' };
+const roleOf = (p) => IDX.roles.get(p?.role) || { label: '' };
 const can = (flag) => !!roleOf(S.me)['can_' + flag];
+const isPartner = () => !!S.who?.agency_id;                 // 当前登录的是代理机构账号
+const canAssign = () => can('manage') || can('edit_all');   // 分配合作机构
 const canEdit = (p) => can('edit_all') || (can('own') && p.owner_id === S.me?.id);
 const canAddEvent = (p) => canEdit(p) || can('comment');
-const kindsFor = (p) => (canEdit(p) ? Object.keys(EVENT_KINDS) : COMMENT_KINDS);
-const canDelEvent = (e, p) => can('edit_all') || (e.author_id === S.me?.id && canAddEvent(p));
-const canEditEvent = (e, p) => canDelEvent(e, p);
+const kindsFor = (p) => (canEdit(p) ? Object.keys(EVENT_KINDS) : isPartner() ? ['feedback', 'note'] : ['feedback', 'advisor', 'note']);
+const canEditEvent = (e, p) => !SYSTEM_KINDS[e.kind] && (can('edit_all') || (e.author_id === S.me?.id && canAddEvent(p)));
+const canDelEvent = (e, p) => can('edit_all') || canEditEvent(e, p);
 const canUpload = (p) => canEdit(p) || can('comment');
 const canDelFile = (f, p) => can('edit_all') || (f.uploaded_by === S.me?.id && canUpload(p));
 const canCreate = () => can('own') || can('edit_all');
 const canDelMember = (m) => can('manage') || m.id === S.me?.id;
-const boardMembers = () => S.profiles.filter((p) => p.show_on_board);
-const stageOf = (name) => STAGES.find((s) => s.name === name) || { name, color: '#868e96', bg: '#f1f3f5' };
+const isInternal = (p) => !p.agency_id && !!p.role;
+const canBeOwner = (p) => isInternal(p) && p.is_active && (roleOf(p).can_own || roleOf(p).can_edit_all);
+const activeManagers = (exceptId) => S.profiles.filter((p) => p.id !== exceptId && p.is_active && roleOf(p).can_manage);
+const boardMembers = () => S.profiles.filter((p) => p.show_on_board && p.is_active && isInternal(p));
+const stageOf = (name) => STAGES.find((s) => s.name === name) || { name, color: '#868e96', bg: '#f1f3f5', flag: '' };
 const stageRank = (name) => { const i = STAGES.findIndex((s) => s.name === name); return i >= 0 ? i : 999; };
 const setting = (key) => S.settings.find((s) => s.key === key)?.value ?? '';
 const parseAliases = (s) => String(s || '').split(/[,，、;；\s]+/).map((x) => x.trim()).filter(Boolean);
-const isSubmitted = (p) => !!lastEvent(p.id, 'submit') || SUBMITTED_STAGES.has(p.stage) || isDone(p);
+const agencyName = (id) => IDX.agencies.get(id)?.name || (id && id === S.who?.agency_id ? S.who.agency_name : '') || '合作机构';
+const activeAgencies = () => S.agencies.filter((a) => a.is_active);
+const isDone = (p) => flagOf(p) === 'done';
+const isSubmitted = (p) => SUBMITTED_FLAGS.includes(flagOf(p)) || !!lastEvent(p.id, 'submit');
+// 已经交专利中心，代理却看不到（没分配合作机构，或分配了没开放）：需要有人处理
+const isBlocked = (p) => !(p.agency_id && p.agency_visible) && ['agency', 'revise', 'filed', 'oa'].includes(flagOf(p));
 
 const ts = (x) => (x ? Date.parse(x) || 0 : 0);
-const maxTs = (...xs) => Math.max(0, ...xs.map(ts));
 // 「学生型」账号：只撰写自己的条目，登录后直接进自己的页面
 const isWriterOnly = () => can('own') && !can('comment') && !can('manage') && !can('edit_all');
+
 // 彩色姓名标签
-const who = (p, fallback = '已删除成员') =>
-  `<span class="who" style="--c:${avatarColor(p?.id || '')}" title="${esc(roleOf(p).label || '')}">${esc(p?.name || fallback)}</span>`;
+const chip = (id, name, { title = '', org = '' } = {}) =>
+  `<span class="who" style="--c:${avatarColor(id || name)}" title="${esc(title)}">${esc(name)}${org ? `<i>${esc(org)}</i>` : ''}</span>`;
+const who = (p, fallback = '已删除成员') => chip(p?.id, p?.name || fallback, { title: roleOf(p).label });
+// 记录 / 文件的作者：账号删掉了也还显示当时的姓名
+const authorName = (x) => profile(x.author_id ?? x.uploaded_by)?.name || x.author_name || x.uploader_name || '已删除成员';
+const whoOf = (x) => chip(x.author_id ?? x.uploaded_by, authorName(x), {
+  title: x.agency_id ? agencyName(x.agency_id) : roleOf(profile(x.author_id ?? x.uploaded_by)).label,
+  org: x.agency_id && !isPartner() ? agencyName(x.agency_id) : '',
+});
+
+// 可见范围标签：只有分配了合作机构的条目才需要区分；代理那边不显示
+const visTag = (x, p) => (isPartner() || !p.agency_id ? '' : x.visibility === 'shared'
+  ? `<span class="vis shared" title="${esc(agencyName(p.agency_id))}可以看到">共享</span>`
+  : `<span class="vis" title="合作机构看不到">仅内部</span>`);
 
 // 截止日期状态（仅对未完成条目提示临期 / 逾期）
 function dueInfo(p) {
@@ -124,69 +152,46 @@ function dueInfo(p) {
   if (diff <= 7) return { kind: 'soon', cls: 'due-soon', diff, text: `${diff} 天后截止` };
   return { kind: 'normal', cls: '', diff, text: fmtDate(p.due_date) };
 }
+const isDueAlert = (p) => { const d = dueInfo(p); return !!d && d.kind !== 'normal'; };
 const dueAlertBadge = (p) => {
   const d = dueInfo(p);
   if (!d || d.kind === 'normal') return '';
   return `<span class="due-badge ${d.cls}" title="截止日期 ${fmtDate(p.due_date)}">${icon.clock}${d.text}</span>`;
 };
 
-// 别人（老师 / 专利中心 / 管理员）对这篇条目的意见
-const isReviewComment = (e, p = patent(e.patent_id)) => p && COMMENT_KINDS.includes(e.kind) && e.author_id && e.author_id !== p.owner_id;
-// 某人对某条目「最后处理时间」：手动标记已读 / 自己加的记录 / 自己传的文件
-// 注意：不再使用 p.updated_at，避免管理员提意见顺手改阶段或学生微调进度时误清未读意见
-const markOf = (uid, pid) => IDX.marks.get(`${uid}:${pid}`);
-function handledAt(p, uid) {
-  return maxTs(
-    markOf(uid, p.id),
-    ...eventsOf(p.id).filter((e) => e.author_id === uid).map((e) => e.created_at),
-    ...filesOf(p.id).filter((f) => f.uploaded_by === uid).map((f) => f.created_at),
-  );
-}
-// 撰写人还没回复 / 没点「知道了」的意见
-const newComments = (p) => {
-  const base = handledAt(p, p.owner_id);
-  return eventsOf(p.id).filter((e) => isReviewComment(e, p) && ts(e.created_at) > base);
-};
-const commentPending = (e, p) => ts(e.created_at) > handledAt(p, p.owner_id);
+// ======================= 意见与通知（判断规则在 logic.js） =======================
+const logic = createLogic({
+  eventsOf, filesOf, flagOf, can, me: () => S.me, markOf: (uid, pid, lane) => IDX.marks.get(`${uid}:${pid}:${lane}`),
+});
+const itemText = (it) => (it.type === 'file' ? `批注文件：${it.raw.name}` : it.raw.content || '');
+const itemDate = (it) => (it.type === 'file' ? it.raw.created_at : it.raw.happened_on);
+const lastOpinion = (p) => logic.opinionsOf(p)[0];
+
 // 撰写人本人看到「新意见」（红）；其他人看到「待回复」（黄）
 function pendingBadge(p) {
-  const n = newComments(p).length;
-  if (!n) return '';
-  return p.owner_id === S.me?.id
-    ? `<span class="badge-new" title="有 ${n} 条新意见，回复或点「知道了」后消失">新意见${n > 1 ? ' ' + n : ''}</span>`
-    : `<span class="badge-wait" title="撰写人还没有回复的意见">待回复${n > 1 ? ' ' + n : ''}</span>`;
+  const n = logic.pendingOf(p).length;
+  if (p.owner_id !== S.me?.id) return n ? `<span class="badge-wait" title="撰写人还没有回复的意见">待回复${n > 1 ? ' ' + n : ''}</span>` : '';
+  if (n) return `<span class="badge-new" title="有 ${n} 条新意见，回复或点「知道了」后消失">新意见${n > 1 ? ' ' + n : ''}</span>`;
+  return logic.updatesForOwner(p).length ? '<span class="badge-notice" title="别人更新了这篇的阶段或材料">新动态</span>' : '';
 }
 const doneBadge = (p) => (isDone(p) ? `<span class="badge-done">${icon.check}已完成</span>` : '');
 
-// ---- 审核人通知：撰写人在「我上次处理之后」新增的记录和文件 ----
-function noticeBase(p) {
-  return Math.max(handledAt(p, S.me.id), ts(S.me.created_at));
-}
-function noticeItems(p) {
-  if (!can('comment') || p.owner_id === S.me.id) return [];
-  const base = noticeBase(p);
-  const evs = eventsOf(p.id).filter((e) => e.author_id === p.owner_id && ts(e.created_at) > base)
-    .map((e) => ({ type: 'event', kind: e.kind, at: e.created_at, id: e.id }));
-  const fs = filesOf(p.id).filter((f) => f.uploaded_by === p.owner_id && ts(f.created_at) > base)
-    .map((f) => ({ type: 'file', at: f.created_at, id: f.id }));
-  return [...evs, ...fs].sort((a, b) => ts(b.at) - ts(a.at));
-}
 function myNotices() {
   if (!can('comment')) return [];
-  return S.patents.map((p) => ({ p, items: noticeItems(p) })).filter((n) => n.items.length)
-    .sort((a, b) => ts(b.items[0].at) - ts(a.items[0].at));
+  return S.patents.map((p) => ({ p, items: logic.noticesFor(p) })).filter((n) => n.items.length)
+    .sort((a, b) => b.items[0].at - a.items[0].at);
 }
 function noticeSummary(items) {
   const parts = {};
   for (const it of items) {
-    const label = it.type === 'file' ? '上传文件' : (EVENT_KINDS[it.kind] || EVENT_KINDS.note).label;
+    const label = it.kind === 'await' ? '等待审核' : it.type === 'file' ? '上传文件' : kindInfo(it.kind).label;
     parts[label] = (parts[label] || 0) + 1;
   }
   return Object.entries(parts).map(([k, n]) => (n > 1 ? `${k} ×${n}` : k)).join('、');
 }
-const noticeBadge = (p) => (noticeItems(p).length ? `<span class="badge-notice" title="撰写人有新的提交或文件">新动态</span>` : '');
+const noticeBadge = (p) => (logic.noticesFor(p).length ? '<span class="badge-notice" title="在你上次处理之后有新的提交、意见或文件">新动态</span>' : '');
 function noticeList(list) {
-  if (!list.length) return `<div class="empty small">没有待查看的新动态</div>`;
+  if (!list.length) return '<div class="empty small">没有待查看的新动态</div>';
   return list.map(({ p, items }) => `<div class="nt-item">
       <a class="nt-main" href="#/patent/${p.id}">
         <span class="nt-top">${who(profile(p.owner_id))}<span class="nt-title">《${esc(p.title)}》</span></span>
@@ -196,21 +201,49 @@ function noticeList(list) {
     </div>`).join('');
 }
 
+// ---- 撰写人回复时：这次在回复谁 ----
+// 没手动选过时，只有一方的意见没处理就默认回复它；有多方时不替撰写人猜，没选到的继续提醒
+function replyLanes(p) {
+  if (p.owner_id !== S.me.id) return [];
+  const pending = logic.pendingLanes(p).map((x) => x.lane);
+  if (UI.reply[p.id]) return pending.filter((l) => UI.reply[p.id].has(l));
+  return pending.length === 1 ? pending : [];
+}
+function replyIds(p) {
+  const on = new Set(replyLanes(p));
+  return logic.pendingOf(p).filter((it) => on.has(it.lane)).map((it) => it.id);
+}
+
 const pill = (stage, cls = '') => {
   const s = stageOf(stage);
-  const done = DONE_STAGES.includes(stage);
+  const done = s.flag === 'done';
   return `<span class="pill ${cls} ${done ? 'done' : ''}" style="--pc:${s.color};--pb:${s.bg}">${done ? icon.check : ''}${esc(s.name)}</span>`;
 };
 const bar = (v, cls = '') => `<span class="bar ${cls} ${v >= 100 ? 'done' : ''}"><i style="width:${Math.max(0, Math.min(100, v))}%"></i></span>`;
 
 async function reload() {
   const d = await api.loadAll();
-  Object.assign(S, d);
+  Object.assign(S, d, { patents: d.patents.filter((p) => !p.deleted_at), trash: d.patents.filter((p) => p.deleted_at) });
   rebuildIndex();
   S.me = profile(api.getSession()?.userId) || null;
   S.loaded = true;
   UI.lastLoadAt = Date.now();
+  syncStages();
 }
+// 把 config.js 的阶段列表同步给数据库，数据库据此拒绝列表外的阶段
+function syncStages() {
+  const want = JSON.stringify(STAGES.map((s) => s.name));
+  if (!can('manage') || setting('stages') === want || UI.stagesSynced === want) return;
+  UI.stagesSynced = want;
+  api.setSetting('stages', want).catch(() => { UI.stagesSynced = ''; });
+}
+
+function bellMenuHtml(notices) {
+  return `<div class="bell-head"><b>待查看的新动态</b>${notices.length ? '<button class="link-btn" data-action="dismiss-all">全部忽略</button>' : ''}</div>
+    <div class="bell-list">${noticeList(notices.slice(0, 12))}${notices.length > 12
+      ? `<div class="bell-more">还有 ${notices.length - 12} 条未展开，<a href="#/" class="link-btn" style="padding:0">查看全部</a></div>` : ''}</div>`;
+}
+const bellInner = (notices) => `${icon.bell}${notices.length ? `<span class="bell-n">${notices.length}</span>` : ''}`;
 
 function updateTopbarNotices() {
   const wrap = root.querySelector('.bell-wrap');
@@ -218,14 +251,8 @@ function updateTopbarNotices() {
   const notices = myNotices();
   const btn = wrap.querySelector('.bell');
   btn.classList.toggle('has', notices.length > 0);
-  btn.innerHTML = `${icon.bell}${notices.length ? `<span class="bell-n">${notices.length}</span>` : ''}`;
-  const head = wrap.querySelector('.bell-head');
-  if (head) head.innerHTML = `<b>待查看的新动态</b>${notices.length ? '<button class="link-btn" data-action="dismiss-all">全部忽略</button>' : ''}`;
-  const list = wrap.querySelector('.bell-list');
-  if (list) {
-    list.innerHTML = noticeList(notices.slice(0, 12))
-      + (notices.length > 12 ? `<div class="bell-more">还有 ${notices.length - 12} 条未展开，<a href="#/" class="link-btn" style="padding:0">去总览查看全部</a></div>` : '');
-  }
+  btn.innerHTML = bellInner(notices);
+  wrap.querySelector('.bell-menu').innerHTML = bellMenuHtml(notices);
 }
 
 async function run(fn, okMsg, opts = {}) {
@@ -255,11 +282,21 @@ function handleErr(e) {
   if (e?.code === 'AUTH') {
     S.loaded = false;
     clearPreviewCache();
-    toast(e.message || '请重新登录', 'error');
+    UI.loginTab = 'login';
+    UI.loginMsg = e.message || '请重新登录';
+    document.querySelectorAll('.overlay').forEach((o) => o.querySelector('[data-close]')?.click());
     renderLogin();
     return;
   }
+  if (e?.code === 'DB_OLD') { renderDbOld(); return; }
   toast(e?.message || String(e), 'error');
+}
+
+function renderDbOld() {
+  root.innerHTML = `<div class="center-screen"><div class="card narrow">
+    <h2>系统正在升级</h2>
+    <p class="muted">网页已经是新版，但数据库脚本还没有运行。请管理员打开 Supabase → SQL Editor，粘贴并运行仓库里最新的 <code>supabase/schema.sql</code>，然后回来点「重试」。</p>
+    <div class="head-actions"><button class="btn primary" data-action="retry">重试</button><button class="btn ghost" data-action="logout">退出登录</button></div></div></div>`;
 }
 
 // ======================= 路由 =======================
@@ -273,7 +310,12 @@ async function render() {
   if (!api.getSession()) return renderLogin();
   if (!S.loaded) {
     root.innerHTML = `<div class="center-screen"><div class="spinner"></div></div>`;
-    try { await reload(); } catch (e) { return handleErr(e); }
+    try { await reload(); } catch (e) {
+      if (e?.code) return handleErr(e);
+      root.innerHTML = `<div class="center-screen"><div class="card narrow"><h2>加载失败</h2><p class="muted">${esc(e.message || e)}</p>
+        <button class="btn primary" data-action="retry">重试</button></div></div>`;
+      return;
+    }
   }
   if (!S.me) {
     root.innerHTML = `<div class="center-screen"><div class="card narrow">
@@ -282,6 +324,7 @@ async function render() {
       <button class="btn" data-action="logout">退出登录</button></div></div>`;
     return;
   }
+  const partner = isPartner();
   // 只撰写自己条目的账号，打开网站直接进入自己的页面
   if (!UI.booted) {
     UI.booted = true;
@@ -292,19 +335,20 @@ async function render() {
   }
   const r = parseRoute();
   // 首页统计卡片跳转：#/all/<筛选>，套用筛选后回到 #/all
-  if (r.name === 'all' && r.id) {
-    Object.assign(F, { q: '', owner: '', stage: '', kind: '', flag: '' });
-    if (r.id === 'fix') F.stage = '返回修改';
+  if (!partner && r.name === 'all' && r.id) {
+    Object.assign(F, NO_FILTER);
+    if (r.id === 'fix') F.stage = stageByFlag('revise');
     else if (r.id !== 'reset') F.flag = r.id;
     location.replace('#/all');
     return;
   }
   const notices = myNotices();
   let view;
-  if (r.name === 'member' && profile(r.id)) view = viewMember(profile(r.id));
-  else if (r.name === 'patent' && patent(r.id)) view = viewPatent(patent(r.id));
+  if (r.name === 'patent' && patent(r.id)) view = viewPatent(patent(r.id));
+  else if (partner) view = viewWorkspace(notices);
+  else if (r.name === 'member' && profile(r.id) && isInternal(profile(r.id))) view = viewMember(profile(r.id));
   else if (r.name === 'all') view = viewAll();
-  else if ((r.name === 'admin' || r.name === 'team') && can('manage')) view = viewAdmin(r.id);
+  else if ((r.name === 'admin' || r.name === 'team') && canAssign()) view = viewAdmin(r.id);
   else view = viewHome(notices);
 
   const mine = r.name === 'member' && r.id === S.me.id;
@@ -315,28 +359,25 @@ async function render() {
   root.innerHTML = `
     <header class="topbar ${window.scrollY > 6 ? 'scrolled' : ''}"><div class="wrap topbar-in">
       <a class="brand" href="#/"><span class="brand-mark"></span><span class="brand-text">${esc(cfg.APP_NAME)}</span></a>
-      <nav class="nav">
+      <nav class="nav">${partner ? '<a href="#/" class="active">工作台</a>' : `
         ${can('own') ? nav('mine', '我的条目', `#/member/${S.me.id}`) : ''}
         ${nav('home', '总览', '#/')}
         ${nav('all', '全部条目', '#/all')}
-        ${can('manage') ? nav('admin', '管理', '#/admin') : ''}
+        ${canAssign() ? nav('admin', '管理', can('manage') ? '#/admin' : '#/admin/trash') : ''}`}
       </nav>
       <div class="spacer"></div>
       ${api.mode === 'demo' ? '<span class="demo-badge" title="演示模式，数据只保存在当前浏览器">演示模式</span>' : ''}
       <button class="icon-btn" data-action="refresh" title="刷新最新数据" aria-label="刷新">${icon.refresh}</button>
       ${can('comment') ? `<div class="bell-wrap">
-        <button class="bell ${notices.length ? 'has' : ''}" data-action="bell" title="待查看的新动态" aria-label="待查看的新动态">${icon.bell}${notices.length ? `<span class="bell-n">${notices.length}</span>` : ''}</button>
-        <div class="bell-menu" hidden>
-          <div class="bell-head"><b>待查看的新动态</b>${notices.length ? '<button class="link-btn" data-action="dismiss-all">全部忽略</button>' : ''}</div>
-          <div class="bell-list">${noticeList(notices.slice(0, 12))}${notices.length > 12 ? `<div class="bell-more">还有 ${notices.length - 12} 条未展开，<a href="#/" class="link-btn" style="padding:0">去总览查看全部</a></div>` : ''}</div>
-        </div>
+        <button class="bell ${notices.length ? 'has' : ''}" data-action="bell" title="待查看的新动态" aria-label="待查看的新动态">${bellInner(notices)}</button>
+        <div class="bell-menu" hidden>${bellMenuHtml(notices)}</div>
       </div>` : ''}
       <div class="user-menu">
         <button class="user-btn" data-action="menu">${avatar(S.me, 'sm')}<span>${esc(S.me.name)}</span>${icon.down}</button>
         <div class="menu" hidden>
-          <div class="menu-who"><b>${esc(S.me.name)}</b><span class="muted small">${esc(roleOf(S.me).label)}${S.me.username ? ' · ' + esc(S.me.username) : ''}</span></div>
+          <div class="menu-who"><b>${esc(S.me.name)}</b><span class="muted small">${esc(partner ? S.who.agency_name : roleOf(S.me).label)}${S.me.username ? ' · ' + esc(S.me.username) : ''}</span></div>
           <hr>
-          <button data-action="rename-self">修改显示名</button>
+          ${partner ? '' : '<button data-action="rename-self">修改显示名</button>'}
           <button data-action="change-pw">修改密码</button>
           ${api.mode === 'demo' ? '<button data-action="reset-demo">重置演示数据</button>' : ''}
           <hr><button data-action="logout">退出登录</button>
@@ -345,6 +386,12 @@ async function render() {
     </div></header>
     <main class="wrap main">${view}</main>`;
   afterRender();
+  // 「别人更新了阶段 / 材料」这类动态，撰写人打开看过就算已读（意见不会自动已读）
+  const p = r.name === 'patent' && patent(r.id);
+  if (p && logic.updatesForOwner(p).length && !UI.sysSeen.has(p.id)) {
+    UI.sysSeen.add(p.id);
+    api.markSeen([p.id], 'sys').catch(() => UI.sysSeen.delete(p.id));
+  }
 }
 
 window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
@@ -361,10 +408,8 @@ document.addEventListener('visibilitychange', async () => {
   if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') return;
   try {
     await reload();
-    const r = parseRoute();
-    if (r.name === 'patent' && patent(r.id) && refreshDetailSoft(r.id)) updateTopbarNotices();
-    else render();
-  } catch { /* 静默忽略后台刷新失败 */ }
+    softRender();
+  } catch (e) { if (e?.code) handleErr(e); /* 其他后台刷新失败静默忽略 */ }
 });
 
 // ======================= 登录 / 注册 =======================
@@ -382,9 +427,11 @@ function renderLogin() {
           <button class="${reg ? '' : 'on'}" data-action="login-tab" data-tab="login">登录</button>
           <button class="${reg ? 'on' : ''}" data-action="login-tab" data-tab="register">注册账号</button>
         </div>
+        ${!reg && UI.loginMsg ? `<div class="form-alert">${esc(UI.loginMsg)}</div>` : ''}
         ${reg ? `
         <form class="form" data-form="register" autocomplete="off">
           ${info?.error ? `<div class="form-alert">注册服务暂不可用：${esc(info.error)}</div>` : ''}
+          ${info?.code_required ? '<label class="field"><span>注册码</span><input name="code" required placeholder="向管理员获取" data-check-code></label>' : ''}
           <label class="field"><span>姓名</span><input name="name" required placeholder="人员名单中的姓名或别名" data-check-name>
             <em class="hint" data-name-hint>只有名单里的人可以注册；不在名单请联系管理员</em></label>
           <label class="field"><span>用户名（用于登录）</span><input name="username" required placeholder="小写字母 / 数字 / 拼音，如 zhangsan" autocomplete="username"></label>
@@ -392,15 +439,14 @@ function renderLogin() {
             <label class="field"><span>密码</span><input name="password" type="password" minlength="6" required autocomplete="new-password"></label>
             <label class="field"><span>确认密码</span><input name="password2" type="password" minlength="6" required autocomplete="new-password"></label>
           </div>
-          ${info?.code_required ? `<label class="field"><span>注册码</span><input name="code" required placeholder="向管理员获取"></label>` : ''}
           <button class="btn primary block" type="submit">注册并登录</button>
         </form>` : `
         <form class="form" data-form="login" autocomplete="on">
-          <label class="field"><span>用户名 / 姓名</span><input name="login" autocomplete="username" required placeholder="用户名，或名单中的姓名"></label>
+          <label class="field"><span>用户名 / 姓名</span><input name="login" autocomplete="username" required placeholder="用户名，或名单中的姓名 / 别名"></label>
           <label class="field"><span>密码</span><input name="password" type="password" autocomplete="current-password" required></label>
           <button class="btn primary block" type="submit">登录</button>
         </form>`}
-        ${demo ? `<div class="demo-hint">演示模式 · 账号 <code>zhangsan</code>（管理员）/ <code>lisi</code>（学生）/ <code>chen</code>（老师），密码 <code>123456</code>；名单中「赵六」尚未注册，可用来试注册</div>` : ''}
+        ${demo ? `<div class="demo-hint">演示模式 · 账号 <code>zhangsan</code>（管理员）/ <code>lisi</code>（学生）/ <code>chen</code>（老师）/ <code>zhou</code>、<code>wu</code>（两家代理机构），密码 <code>123456</code>；名单中「赵六」尚未注册，可用来试注册</div>` : ''}
       </div>
     </div>`;
   mountNetCanvases(root);
@@ -422,81 +468,87 @@ async function loadRegInfo() {
 }
 
 // ======================= 总览 =======================
+function opinionRow({ it, p }) {
+  const state = logic.opinionState(it, p);
+  const mineP = p.owner_id === S.me.id;
+  const status = state === 'pending'
+    ? (mineP ? '<span class="badge-new">未读</span>' : '<span class="badge-wait">待回复</span>')
+    : `<span class="badge-ok">${state === 'replied' ? '已回复' : '已读'}</span>`;
+  const k = it.type === 'file' ? { cls: 'ev-advisor', verb: '上传了批注文件' } : kindInfo(it.kind);
+  const text = it.type === 'file' ? it.raw.name : it.raw.content;
+  return `<a class="cm-row ${state === 'pending' ? '' : 'handled'}" href="#/patent/${p.id}">
+    <span class="cm-date">${fmtShort(itemDate(it))}</span>
+    <span class="ev-dot ${k.cls}"></span>
+    <span class="cm-text">${whoOf(it.raw)} 对 ${who(profile(p.owner_id))}《${esc(p.title)}》${k.verb}${text ? '：' : ''}<span class="muted">${esc(text)}</span></span>
+    ${status}
+  </a>`;
+}
+
 function viewHome(notices) {
   const ps = S.patents;
-  const submitted = ps.filter(isSubmitted).length;
-  const toFix = ps.filter((p) => p.stage === '返回修改').length;
-  const pending = ps.filter((p) => newComments(p).length).length;
-  const done = ps.filter(isDone).length;
-  const dueAlerts = ps.filter((p) => { const d = dueInfo(p); return d && d.kind !== 'normal'; }).length;
+  const count = (fn) => ps.filter(fn).length;
+  const filed = count((p) => ['filed', 'oa'].includes(flagOf(p)));
+  const done = count(isDone);
+  const toFix = count((p) => flagOf(p) === 'revise');
+  const pending = count((p) => logic.pendingOf(p).length);
+  const dueAlerts = count(isDueAlert);
 
   const statItems = [
     ['条目总数', ps.length, '', 'reset'],
-    ['已交专利中心', submitted, '', 'submitted'],
+    ['已交专利中心', count(isSubmitted), '', 'submitted'],
+    ...(filed ? [['受理 / 审查中', filed, '', 'filed']] : []),
     ['已完成', done, done ? 'good' : '', 'done'],
     ['返回修改', toFix, toFix ? 'warn' : '', 'fix'],
     ['意见待回复', pending, pending ? 'warn' : '', 'pending'],
+    ...(dueAlerts ? [['临期 / 逾期', dueAlerts, 'due-alert', 'due']] : []),
   ];
-  if (dueAlerts > 0) statItems.push(['临期 / 逾期', dueAlerts, 'due-alert', 'due']);
   const stats = statItems.map(([k, v, c, f]) =>
     `<a class="stat ${c}" href="#/all/${f}" title="查看${k}的条目"><div class="stat-v">${v}</div><div class="stat-k">${k}${icon.chevron}</div></a>`).join('');
 
   // 合并「待查看的新动态」与「专利中心 / 老师意见」为紧凑标签卡片，缩短首页首屏高度
-  const allComments = S.events.filter((e) => isReviewComment(e))
-    .sort((a, b) => ts(b.created_at) - ts(a.created_at));
-  const nPendingC = allComments.filter((e) => commentPending(e, patent(e.patent_id))).length;
-  const comments = UI.cmPendingOnly ? allComments.filter((e) => commentPending(e, patent(e.patent_id))) : allComments;
-  const shown = comments.slice(0, UI.moreComments ? 20 : 4);
+  const allOpinions = ps.flatMap((p) => logic.opinionsOf(p).map((it) => ({ it, p }))).sort((a, b) => b.it.at - a.it.at);
+  const waiting = allOpinions.filter(({ it, p }) => logic.opinionState(it, p) === 'pending');
+  const opinions = UI.cmPendingOnly ? waiting : allOpinions;
+  const shown = opinions.slice(0, UI.moreComments ? 20 : 4);
 
   const showNoticeTab = can('comment') && notices.length > 0;
   const activeTab = showNoticeTab ? (UI.homeTab || 'notices') : 'comments';
-
-  const commentsBody = shown.map((e) => {
-    const p = patent(e.patent_id);
-    const k = EVENT_KINDS[e.kind] || EVENT_KINDS.note;
-    const pend = commentPending(e, p);
-    const mineP = p.owner_id === S.me.id;
-    const status = pend
-      ? (mineP ? '<span class="badge-new">未读</span>' : '<span class="badge-wait">待回复</span>')
-      : (eventsOf(p.id).some((x) => x.author_id === p.owner_id && ts(x.created_at) > ts(e.created_at))
-        || filesOf(p.id).some((f) => f.uploaded_by === p.owner_id && ts(f.created_at) > ts(e.created_at))
-        ? '<span class="badge-ok">已回复</span>' : '<span class="badge-ok">已读</span>');
-    return `<a class="cm-row ${pend ? '' : 'handled'}" href="#/patent/${p.id}">
-      <span class="cm-date">${fmtShort(e.happened_on)}</span>
-      <span class="ev-dot ${k.cls}"></span>
-      <span class="cm-text">${who(profile(e.author_id))} 对 ${who(profile(p.owner_id))}《${esc(p.title)}》${k.verb}${e.content ? '：' : ''}<span class="muted">${esc(e.content)}</span></span>
-      ${status}
-    </a>`;
-  }).join('') || `<div class="empty small">${UI.cmPendingOnly ? '所有意见都已回复 👍' : '暂无意见'}</div>`;
+  const opinionsBody = shown.map(opinionRow).join('')
+    || `<div class="empty small">${UI.cmPendingOnly ? '所有意见都已处理 👍' : '暂无意见'}</div>`;
 
   const attentionPanel = `<section class="card home-panel">
     <div class="hp-head">
       ${showNoticeTab ? `<div class="hp-tabs">
         <button class="hp-tab ${activeTab === 'notices' ? 'on' : ''}" data-action="home-tab" data-tab="notices">待查看的新动态 <span class="count hot">${notices.length}</span></button>
-        <button class="hp-tab ${activeTab === 'comments' ? 'on' : ''}" data-action="home-tab" data-tab="comments">专利中心 / 老师意见 <span class="count">${allComments.length}</span></button>
-      </div>` : `<h2 class="sec-title in-card" style="margin:0">专利中心 / 老师意见 <span class="count">${allComments.length}</span></h2>`}
+        <button class="hp-tab ${activeTab === 'comments' ? 'on' : ''}" data-action="home-tab" data-tab="comments">专利中心 / 老师意见 <span class="count">${allOpinions.length}</span></button>
+      </div>` : `<h2 class="sec-title in-card" style="margin:0">专利中心 / 老师意见 <span class="count">${allOpinions.length}</span></h2>`}
       <div class="hp-right">
         ${activeTab === 'notices'
           ? `<button class="link-btn" data-action="dismiss-all" style="padding:0">全部忽略</button>`
           : `<div class="seg mini">
               <button class="${UI.cmPendingOnly ? '' : 'on'}" data-action="cm-filter" data-v="all">全部</button>
-              <button class="${UI.cmPendingOnly ? 'on' : ''}" data-action="cm-filter" data-v="pending">待回复 ${nPendingC}</button>
+              <button class="${UI.cmPendingOnly ? 'on' : ''}" data-action="cm-filter" data-v="pending">待回复 ${waiting.length}</button>
             </div>`}
       </div>
     </div>
     ${activeTab === 'notices'
-      ? `<p class="muted small nt-tip">撰写人在你上次处理之后新增的提交、修改和文件。你在该条目里留下意见或上传文件后自动消失，也可以点「忽略」。</p>${noticeList(notices)}`
-      : `${commentsBody}${comments.length > 4 ? `<button class="link-btn" data-action="more-comments">${UI.moreComments ? '收起' : `查看更多（共 ${comments.length} 条）`}</button>` : ''}`}
+      ? `<p class="muted small nt-tip">你上次处理之后新增的提交、文件、阶段变化和代理意见。你在该条目里留下意见或上传文件后自动消失，也可以点「忽略」。</p>${noticeList(notices)}`
+      : `${opinionsBody}${opinions.length > 4 ? `<button class="link-btn" data-action="more-comments">${UI.moreComments ? '收起' : `查看更多（共 ${opinions.length} 条）`}</button>` : ''}`}
   </section>`;
 
-  const recentEvents = S.events.filter((e) => patent(e.patent_id)).slice()
-    .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, 10);
+  const blocked = canAssign() && activeAgencies().length ? count(isBlocked) : 0;
+  const blockedBar = blocked ? `<div class="notice-bar">${icon.bell}<span>有 <b>${blocked}</b> 篇已交专利中心，但代理还看不到（没分配合作机构，或还没开放）。</span>
+      <a class="btn sm" href="#/all/blocked">查看</a></div>` : '';
+
+  // 分配变更多是管理员批量操作，不进首页动态，免得刷屏（条目详情里能看到）
+  const recentEvents = S.events.filter((e) => patent(e.patent_id) && e.kind !== 'assign')
+    .sort((a, b) => ts(b.created_at) - ts(a.created_at)).slice(0, 10);
   const feedLine = (e) => {
     const p = patent(e.patent_id);
-    const k = EVENT_KINDS[e.kind] || EVENT_KINDS.note;
+    const k = kindInfo(e.kind);
     return `<a class="feed-row" href="#/patent/${p.id}" title="${esc(e.content)}">
       <span class="ev-dot ${k.cls}"></span><span class="fr-kind">${esc(k.label)}</span>
-      <span class="fr-who">${esc(profile(e.author_id)?.name || '')}</span>
+      <span class="fr-who">${esc(authorName(e))}</span>
       <span class="fr-title">${esc(p.title)}</span><span class="fr-content">${esc(e.content)}</span>
       <span class="fr-date">${fmtShort(e.happened_on)}</span></a>`;
   };
@@ -504,7 +556,7 @@ function viewHome(notices) {
   const feedOpen = localStorage.getItem('pt_feed_open') === '1';
   const feed = `<details class="card feed-box" data-feed ${feedOpen ? 'open' : ''}>
     <summary><span class="fb-title">全部动态</span><span class="count">${recentEvents.length}</span>
-      <span class="fb-latest">${latest ? `<span class="ev-dot ${(EVENT_KINDS[latest.kind] || EVENT_KINDS.note).cls}"></span>${esc(profile(latest.author_id)?.name || '')} · ${esc((EVENT_KINDS[latest.kind] || EVENT_KINDS.note).label)} · ${esc(patent(latest.patent_id).title)}` : '暂无动态'}</span>
+      <span class="fb-latest">${latest ? `<span class="ev-dot ${kindInfo(latest.kind).cls}"></span>${esc(authorName(latest))} · ${esc(kindInfo(latest.kind).label)} · ${esc(patent(latest.patent_id).title)}` : '暂无动态'}</span>
       <span class="fb-toggle">${icon.down}</span></summary>
     <div class="feed-list">${recentEvents.map(feedLine).join('') || '<div class="empty small">暂无动态</div>'}</div>
   </details>`;
@@ -522,8 +574,9 @@ function viewHome(notices) {
         </div>
         ${canCreate() ? `<button class="btn warm" data-action="new-patent">${icon.plus}新建条目</button>` : ''}
       </div>
-      <div class="stats" style="${statItems.length > 5 ? 'grid-template-columns:repeat(auto-fit,minmax(160px,1fr))' : ''}">${stats}</div>
+      <div class="stats" style="${statItems.length > 5 ? 'grid-template-columns:repeat(auto-fit,minmax(150px,1fr))' : ''}">${stats}</div>
     </section>
+    ${blockedBar}
     ${attentionPanel}
     ${feed}
     <h2 class="sec-title accent-bar">成员进度</h2>
@@ -543,7 +596,7 @@ function stageBar(list) {
 function memberCard(m) {
   const list = patentsOf(m.id).slice().sort((a, b) => ts(a.created_at) - ts(b.created_at));
   const done = list.filter(isDone).length;
-  const nNew = list.filter((p) => newComments(p).length).length;
+  const nNew = list.filter((p) => logic.pendingOf(p).length).length;
   const open = UI.expanded.has(m.id);
   return `<div class="card member-card ${open ? 'expanded' : ''}" data-card="${m.id}">
     <div class="mc-head">
@@ -552,7 +605,7 @@ function memberCard(m) {
         <div class="mc-who"><div class="mc-name">${esc(m.name)} <span class="role-tag">${esc(roleOf(m).label)}</span></div>
           <div class="muted small">${list.length} 篇${done ? ` · <span class="good-text">已完成 ${done}</span>` : ''}${nNew ? ` · <span class="warn-text">${nNew} 篇意见待回复</span>` : ''}</div></div>
       </a>
-      ${canDelMember(m) ? `<button class="icon-btn subtle mc-del" data-action="del-member" data-id="${m.id}" title="删除成员">${icon.trash}</button>` : ''}
+      ${canDelMember(m) ? `<button class="icon-btn subtle mc-del" data-action="del-member" data-id="${m.id}" title="${m.id === S.me.id ? '注销我的账号' : '停用 / 删除账号'}">${icon.trash}</button>` : ''}
     </div>
     ${stageBar(list)}
     <ul class="mc-list">
@@ -569,20 +622,21 @@ function memberCard(m) {
 
 // ======================= 个人页 =======================
 function viewMember(m) {
-  const list = patentsOf(m.id).slice().sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  const list = patentsOf(m.id).slice().sort((a, b) => ts(a.created_at) - ts(b.created_at));
   const done = list.filter(isDone).length;
   const submitted = list.filter(isSubmitted).length;
-  const canNew = can('edit_all') || (can('own') && m.id === S.me.id);
+  const self = m.id === S.me.id;
+  const canNew = m.is_active && (can('edit_all') || (can('own') && self));
   const rows = list.map(itemRow).join('') || `<div class="empty">还没有条目${canNew ? '，点击右上角「新建条目」添加' : ''}</div>`;
   return `
     <div class="crumbs"><a href="#/">总览</a>${icon.chevron}<span>${esc(m.name)}</span></div>
     <div class="page-head">
       <div class="person-head">${avatar(m, 'xl')}<div>
-        <h1>${esc(m.name)} <span class="role-tag lg">${esc(roleOf(m).label)}</span></h1>
+        <h1>${esc(m.name)} <span class="role-tag lg">${esc(roleOf(m).label)}</span>${m.is_active ? '' : '<span class="role-tag lg">已停用</span>'}</h1>
         <p class="muted">${list.length} 篇 · 已交专利中心 ${submitted}${done ? ` · <span class="good-text">已完成 ${done}</span>` : ''}</p>
       </div></div>
       <div class="head-actions">
-        ${canDelMember(m) ? `<button class="btn ghost danger-text" data-action="del-member" data-id="${m.id}">${icon.trash}${m.id === S.me.id ? '注销我的账号' : '删除成员'}</button>` : ''}
+        ${canDelMember(m) ? `<button class="btn ghost danger-text" data-action="del-member" data-id="${m.id}">${icon.trash}${self ? '注销我的账号' : '停用 / 删除账号'}</button>` : ''}
         ${canNew ? `<button class="btn primary" data-action="new-patent" data-owner="${m.id}">${icon.plus}新建条目</button>` : ''}
       </div>
     </div>
@@ -592,48 +646,123 @@ function viewMember(m) {
 
 function itemRow(p) {
   const sub = firstEvent(p.id, 'submit');
-  const fb = eventsOf(p.id).find((e) => isReviewComment(e, p));
-  const nf = filesOf(p.id).length;
-  const fbKind = fb ? (EVENT_KINDS[fb.kind] || EVENT_KINDS.note) : null;
+  const op = lastOpinion(p);
+  const partner = isPartner();
   return `<a class="card item-row ${isDone(p) ? 'done' : ''}" href="#/patent/${p.id}">
     <div class="ir-main">
       <div class="ir-title">${esc(p.title)} ${doneBadge(p)}${dueAlertBadge(p)}${pendingBadge(p)}${noticeBadge(p)}</div>
-      <div class="ir-meta"><span class="tag">${esc(p.kind)}</span><span class="muted">更新于 ${relTime(p.updated_at)}</span>
-        ${p.due_date ? `<span class="muted">· 截止 ${fmtDate(p.due_date)}</span>` : ''}</div>
-      ${fb ? `<div class="ir-fb"><span class="ev-dot ${fbKind.cls}"></span><b>${fmtShort(fb.happened_on)} ${esc(profile(fb.author_id)?.name || '')}：</b>${esc(fb.content)}</div>` : ''}
+      <div class="ir-meta"><span class="tag">${esc(p.kind)}</span>${partner ? who(profile(p.owner_id)) : p.agency_id ? `<span class="tag org">${esc(agencyName(p.agency_id))}${p.agency_visible ? '' : ' · 未开放'}</span>` : ''}
+        <span class="muted">更新于 ${relTime(p.updated_at)}</span>
+        ${p.due_date ? `<span class="muted">· 截止 ${fmtDate(p.due_date)}</span>` : ''}${p.application_no ? `<span class="muted">· ${esc(p.application_no)}</span>` : ''}</div>
+      ${op ? `<div class="ir-fb"><span class="ev-dot ${op.type === 'file' ? 'ev-advisor' : kindInfo(op.kind).cls}"></span><b>${fmtShort(itemDate(op))} ${esc(authorName(op.raw))}：</b>${esc(itemText(op))}</div>` : ''}
     </div>
     <div class="ir-prog">${bar(p.progress)}<span>${p.progress}%</span></div>
     <div class="ir-stage">${pill(p.stage)}</div>
     <div class="ir-dates">
       <div><span class="muted">提交</span> ${sub ? fmtDate(sub.happened_on) : '—'}</div>
-      <div><span class="muted">意见</span> ${fb ? fmtDate(fb.happened_on) : '—'}</div>
+      <div><span class="muted">意见</span> ${op ? fmtDate(itemDate(op)) : '—'}</div>
     </div>
-    <div class="ir-files" title="文件数">${icon.clip}${nf}</div>
+    <div class="ir-files" title="文件数">${icon.clip}${filesOf(p.id).length}</div>
   </a>`;
 }
 
+// ======================= 代理机构工作台 =======================
+// 只有开放给本机构的条目；没有成员卡片、统计和其他机构的任何信息
+const WS_TABS = [
+  ['wait', '待审', (p) => logic.awaitingReview(p) > 0],
+  ['back', '已返回修改', (p) => flagOf(p) === 'revise'],
+  ['filed', '已受理', (p) => ['filed', 'oa', 'done'].includes(flagOf(p))],
+  ['due', '临期 / 逾期', isDueAlert],
+  ['all', '全部', () => true],
+];
+function viewWorkspace(notices) {
+  const groups = WS_TABS.map(([key, label, fn]) => ({ key, label, list: S.patents.filter(fn) }));
+  const cur = groups.find((g) => g.key === UI.wsTab) || groups.find((g) => g.key === 'wait' && g.list.length) || groups[groups.length - 1];
+  const list = cur.list.slice().sort((a, b) => String(a.due_date || '9').localeCompare(String(b.due_date || '9')) || ts(b.updated_at) - ts(a.updated_at));
+  return `
+    <section class="hero-band band-navy">
+      <canvas class="net-canvas" data-net data-theme="dark" data-density="0.6" aria-hidden="true"></canvas>
+      <div class="hero-top"><div>
+        <h1 class="hero-title">${esc(S.who.agency_name)} <span class="hero-en">WORKSPACE</span></h1>
+        <p class="hero-sub">${today()} · 共 ${S.patents.length} 篇合作条目 · 点击卡片切换</p>
+      </div></div>
+      <div class="stats">${groups.map((g) => `<button class="stat ${g.key === cur.key ? 'on' : ''} ${g.list.length && g.key === 'wait' ? 'warn' : ''} ${g.list.length && g.key === 'due' ? 'due-alert' : ''}" data-action="ws-tab" data-tab="${g.key}">
+        <div class="stat-v">${g.list.length}</div><div class="stat-k">${g.label}</div></button>`).join('')}</div>
+    </section>
+    ${notices.length ? `<section class="card home-panel">
+      <div class="hp-head"><h2 class="sec-title in-card" style="margin:0">待查看的新动态 <span class="count hot">${notices.length}</span></h2>
+        <button class="link-btn" data-action="dismiss-all" style="padding:0">全部忽略</button></div>
+      <p class="muted small nt-tip">你们上次处理之后新增的提交、文件和回复。提交意见后自动消失，也可以点「忽略」。</p>${noticeList(notices)}</section>` : ''}
+    <h2 class="sec-title accent-bar">${cur.label} <span class="count">${list.length}</span></h2>
+    <div class="item-list" style="margin-top:0">${list.map(itemRow).join('') || `<div class="empty">${cur.key === 'wait' ? '没有等待审核的条目' : '这里还没有条目'}</div>`}</div>`;
+}
+
 // ======================= 条目详情（支持局部刷新，不打断右侧文档阅读） =======================
+// 审核人给的建议（阶段 / 截止日期 / 申请号），由撰写人或管理员一键采纳
+const SUGGEST_FIELDS = ['stage', 'due_date', 'application_no'];
+const suggestDiff = (p, s) => Object.fromEntries(SUGGEST_FIELDS.filter((k) => s?.[k] && String(p[k] || '').slice(0, 60) !== s[k]).map((k) => [k, s[k]]));
+const latestSuggest = (p) => eventsOf(p.id).filter((e) => e.suggest).sort((a, b) => ts(b.created_at) - ts(a.created_at))[0];
+function suggestHtml(e, p) {
+  if (!e.suggest) return '';
+  const s = e.suggest;
+  const bits = [s.stage ? `阶段改为 ${pill(s.stage, 'sm')}` : '', s.due_date ? `截止日期 <b>${esc(s.due_date)}</b>` : '', s.application_no ? `申请号 <b>${esc(s.application_no)}</b>` : ''].filter(Boolean);
+  const newest = latestSuggest(p) === e;
+  const left = Object.keys(suggestDiff(p, s)).length;
+  const act = !newest ? '' : !left ? '<span class="badge-ok">已采纳</span>'
+    : canEdit(p) ? `<button class="btn sm" data-action="adopt" data-id="${e.id}">采纳</button>` : '<span class="muted">待采纳</span>';
+  return `<div class="suggest"><span>建议：${bits.join('，')}</span>${act}</div>`;
+}
+
+// 撰写人看到的提醒：每一方的意见单独一行，分别回复或确认
+function ownerNoticeHtml(p) {
+  if (p.owner_id !== S.me.id) return '';
+  const lanes = logic.pendingLanes(p);
+  const ups = logic.updatesForOwner(p);
+  return `${lanes.length ? `<div class="notice-bar mine">${icon.bell}<div class="nb-list">
+      ${lanes.map(({ lane, items }) => `<div class="nb-row"><span class="nb-text">${whoOf(items[0].raw)} 有 <b>${items.length}</b> 条新意见：${esc(itemText(items[0]))}</span>
+        <button class="btn sm" data-action="reply-lane" data-id="${p.id}" data-lane="${esc(lane)}">回复</button>
+        <button class="btn sm ghost" data-action="ack" data-id="${p.id}" data-lane="${esc(lane)}">知道了</button></div>`).join('')}
+    </div></div>` : ''}
+    ${ups.length ? `<div class="notice-bar">${icon.bell}<span>${whoOf(ups[0].raw)} 更新了这篇：${esc(noticeSummary(ups))}${ups[0].raw.content ? `（${esc(ups[0].raw.content.slice(0, 60))}）` : ''}</span>
+      <button class="btn sm" data-action="ack" data-id="${p.id}" data-lane="sys">知道了</button></div>` : ''}`;
+}
+
+function agencyLineHtml(p) {
+  const bits = [];
+  if (!isPartner() && (p.agency_id || S.agencies.length)) {
+    bits.push(`<div class="ol-item"><span class="ov-k">合作机构</span>${p.agency_id
+      ? `<b>${esc(agencyName(p.agency_id))}</b><span class="vis ${p.agency_visible ? 'shared' : ''}">${p.agency_visible ? '已开放' : '暂未开放'}</span>
+         ${canEdit(p) ? `<button class="link-btn" data-action="toggle-open" data-id="${p.id}">${p.agency_visible ? '暂停开放' : '开放'}</button>` : ''}`
+      : '<span class="muted">未分配</span>'}
+      ${canAssign() ? `<button class="link-btn" data-action="assign" data-id="${p.id}">${p.agency_id ? '调整' : '分配'}</button>` : ''}</div>`);
+  }
+  if (p.application_no) bits.push(`<div class="ol-item"><span class="ov-k">申请号 / 登记号</span><b>${esc(p.application_no)}</b></div>`);
+  return bits.length ? `<div class="card ov-line">${bits.join('')}</div>` : '';
+}
+
 function detailTopHtml(p) {
   const owner = profile(p.owner_id);
   const editable = canEdit(p);
-  const evs = eventsOf(p.id);
+  const partner = isPartner();
   const sub = firstEvent(p.id, 'submit');
-  const fb = evs.find((e) => isReviewComment(e, p));
-  const nNew = newComments(p).length;
-  const nItems = noticeItems(p);
-  const stageOpts = (sel) => STAGES.map((s) => `<option ${s.name === sel ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+  const op = lastOpinion(p);
+  const notices = logic.noticesFor(p);
+  const stageOpts = `${STAGES.some((s) => s.name === p.stage) ? '' : `<option selected>${esc(p.stage)}</option>`}${STAGES.map((s) => `<option ${s.name === p.stage ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}`;
+  const name = esc(owner?.name || '已删除成员');
 
   let note = '';
-  if (!editable && can('comment')) note = `<div class="readonly-note review">审核模式 · 你可以对 ${esc(owner?.name || '')} 的这篇条目提出意见、批注，或上传批注文件；不能修改条目本身</div>`;
-  else if (!editable) note = `<div class="readonly-note">只读 · 这是 ${esc(owner?.name || '')} 的条目，你可以查看和下载文件</div>`;
+  if (partner) note = `<div class="readonly-note review">你可以对这篇条目提出意见、上传批注文件，也可以建议调整阶段；提交后 ${name} 会收到提醒</div>`;
+  else if (!editable && can('comment')) note = `<div class="readonly-note review">审核模式 · 你可以对 ${name} 的这篇条目提出意见、批注，或上传批注文件；不能修改条目本身</div>`;
+  else if (!editable) note = `<div class="readonly-note">只读 · 这是 ${name} 的条目，你可以查看和下载文件</div>`;
+  const blocked = !partner && isBlocked(p) && (p.agency_id || activeAgencies().length);
 
   return `
-    <div class="crumbs"><a href="#/">总览</a>${icon.chevron}${owner ? `<a href="#/member/${owner.id}">${esc(owner.name)}</a>` : '<span>已删除成员</span>'}${icon.chevron}<span class="clip">${esc(p.title)}</span></div>
+    <div class="crumbs"><a href="#/">${partner ? '工作台' : '总览'}</a>${icon.chevron}${partner ? '' : `${owner ? `<a href="#/member/${owner.id}">${name}</a>` : `<span>${name}</span>`}${icon.chevron}`}<span class="clip">${esc(p.title)}</span></div>
     <div class="page-head detail-head">
       <div>
         <div class="tags"><span class="tag">${esc(p.kind)}</span>${pill(p.stage)}${dueAlertBadge(p)}${pendingBadge(p)}</div>
         <h1 class="detail-title">${esc(p.title)}</h1>
-        <p class="muted">撰写人 ${esc(owner?.name || '已删除成员')} · 创建于 ${fmtDate(p.created_at)} · 更新于 ${relTime(p.updated_at)}</p>
+        <p class="muted">撰写人 ${name} · 创建于 ${fmtDate(p.created_at)} · 更新于 ${relTime(p.updated_at)}</p>
       </div>
       ${editable ? `<div class="head-actions">
         <button class="btn" data-action="edit-patent" data-id="${p.id}">${icon.edit}编辑</button>
@@ -651,58 +780,78 @@ function detailTopHtml(p) {
         </div>
       </div>
       <div class="ov-cell"><div class="ov-k">当前阶段</div>
-        ${editable ? `<select class="stage-select" data-change="stage" data-id="${p.id}">${stageOpts(p.stage)}</select>` : pill(p.stage)}</div>
+        ${editable ? `<select class="stage-select" data-change="stage" data-id="${p.id}">${stageOpts}</select>` : pill(p.stage)}</div>
       <div class="ov-cell"><div class="ov-k">首次提交</div><div class="ov-v">${sub ? fmtDate(sub.happened_on) : '—'}</div></div>
-      <div class="ov-cell"><div class="ov-k">最近意见</div><div class="ov-v">${fb ? fmtDate(fb.happened_on) : '—'}</div></div>
+      <div class="ov-cell"><div class="ov-k">最近意见</div><div class="ov-v">${op ? fmtDate(itemDate(op)) : '—'}</div></div>
       <div class="ov-cell"><div class="ov-k">截止日期</div><div class="ov-v">${p.due_date ? `${fmtDate(p.due_date)}${dueAlertBadge(p)}` : '—'}</div></div>
     </div>
+    ${agencyLineHtml(p)}
     ${isDone(p) ? `<div class="done-bar">${icon.check}<span>该条目已完成（${esc(p.stage)}）</span></div>` : ''}
-    ${nNew && p.owner_id === S.me.id ? `<div class="notice-bar mine">${icon.bell}<span>你有 <b>${nNew}</b> 条新意见。添加记录或上传文件回复后会自动消除；只是通知性质的意见，可以直接点「知道了」。</span>
-      <button class="btn sm" data-action="ack" data-id="${p.id}">知道了</button></div>` : ''}
-    ${nItems.length ? `<div class="notice-bar">${icon.bell}<span>${who(owner)} 在你上次处理之后有 <b>${nItems.length}</b> 条新动态：${esc(noticeSummary(nItems))}。留下意见后会自动标为已处理。</span>
+    ${ownerNoticeHtml(p)}
+    ${notices.length ? `<div class="notice-bar">${icon.bell}<span>${notices[0].kind === 'await' ? `这篇正在等待审核（${esc(p.stage)}）。` : `在你上次处理之后有 <b>${notices.length}</b> 条新动态：${esc(noticeSummary(notices))}。`}留下意见后会自动标为已处理。</span>
       <button class="btn sm" data-action="dismiss" data-id="${p.id}">标为已处理</button></div>` : ''}
+    ${blocked ? `<div class="notice-bar">${icon.bell}<span>这篇已交专利中心，但${p.agency_id ? `还没开放给「${esc(agencyName(p.agency_id))}」，对方看不到。` : `还没分配合作机构，代理看不到。${canAssign() ? '' : '请管理员分配。'}`}</span>
+      ${p.agency_id ? (editable ? `<button class="btn sm" data-action="toggle-open" data-id="${p.id}">开放</button>` : '')
+        : canAssign() ? `<button class="btn sm" data-action="assign" data-id="${p.id}">分配</button>` : ''}</div>` : ''}
     ${note}
-    ${p.description ? `<div class="card desc"><div class="ov-k">说明</div><div class="desc-text">${esc(p.description)}</div></div>` : ''}`;
+    ${p.description ? `<div class="card desc"><div class="ov-k">说明${S.agencies.length ? '（仅课题组可见）' : ''}</div><div class="desc-text">${esc(p.description)}</div></div>` : ''}`;
 }
 
 function detailTimelineHtml(p) {
   const evs = eventsOf(p.id);
-  const nIds = new Set(noticeItems(p).map((x) => x.id));
+  const nIds = new Set(logic.noticesFor(p).map((x) => x.id));
+  const states = new Map(logic.opinionsOf(p).map((it) => [it.id, logic.opinionState(it, p)]));
+  const mine = p.owner_id === S.me.id;
+  const attached = group(filesOf(p.id).filter((f) => f.event_id), 'event_id');
   return evs.map((e) => {
-    const k = EVENT_KINDS[e.kind] || EVENT_KINDS.note;
-    const fromOther = isReviewComment(e, p);
-    const pend = fromOther && commentPending(e, p);
-    const isNew = pend && p.owner_id === S.me.id;
-    const isWait = pend && p.owner_id !== S.me.id;
-    return `<li class="tl-item ${fromOther ? 'from-other' : ''} ${nIds.has(e.id) ? 'is-notice' : ''}">
+    const k = kindInfo(e.kind);
+    const fresh = nIds.has(e.id) ? '<span class="badge-notice">新动态</span>' : '';
+    const del = canDelEvent(e, p) ? `<button class="icon-btn subtle" data-action="del-event" data-id="${e.id}" title="删除记录">${icon.trash}</button>` : '';
+    if (SYSTEM_KINDS[e.kind]) {
+      const m = e.kind === 'stage' && /^(.+) → (.+)$/.exec(e.content);
+      return `<li class="tl-item system"><span class="ev-dot ${k.cls}"></span><div class="tl-body"><div class="tl-top">
+        <span class="muted">${fmtDate(e.happened_on)} ${e.author_id || e.author_name ? esc(authorName(e)) : '系统'}</span>
+        ${m ? `<span class="muted">把阶段从 ${esc(m[1])} 改为</span>${pill(m[2], 'sm')}` : `<span class="muted">${esc(e.content)}</span>`}${fresh}
+        ${del ? `<span class="tl-actions">${del}</span>` : ''}</div></div></li>`;
+    }
+    const state = states.get(e.id);
+    const files = (attached.get(e.id) || []).slice().reverse();   // 按上传先后
+    return `<li class="tl-item ${state ? 'from-other' : ''} ${nIds.has(e.id) ? 'is-notice' : ''}">
       <span class="ev-dot ${k.cls}"></span>
       <div class="tl-body">
-        <div class="tl-top"><b>${k.label}</b>${who(profile(e.author_id))}<span class="muted">${fmtDate(e.happened_on)}</span>
-          ${isNew ? '<span class="badge-new">新</span>' : ''}${isWait ? '<span class="badge-wait">待回复</span>' : ''}${nIds.has(e.id) ? '<span class="badge-notice">新动态</span>' : ''}
-          ${canEditEvent(e, p) ? `<span class="tl-actions">
-            <button class="icon-btn" data-action="edit-event" data-id="${e.id}" title="编辑记录">${icon.edit}</button>
-            <button class="icon-btn subtle" data-action="del-event" data-id="${e.id}" title="删除记录">${icon.trash}</button>
+        <div class="tl-top"><b>${k.label}</b>${whoOf(e)}<span class="muted">${fmtDate(e.happened_on)}</span>${visTag(e, p)}
+          ${state === 'pending' ? (mine ? '<span class="badge-new">新</span>' : '<span class="badge-wait">待回复</span>') : ''}${fresh}
+          ${del ? `<span class="tl-actions">
+            ${canEditEvent(e, p) ? `<button class="icon-btn" data-action="edit-event" data-id="${e.id}" title="编辑记录">${icon.edit}</button>` : ''}${del}
           </span>` : ''}</div>
         ${e.content ? `<div class="tl-content">${esc(e.content)}</div>` : ''}
+        ${files.length ? `<div class="tl-files">${files.map((f) => `<button data-action="pv-file" data-id="${f.id}" title="预览 ${esc(f.name)}">${icon.clip}${esc(f.name)}</button>`).join('')}</div>` : ''}
+        ${suggestHtml(e, p)}
       </div></li>`;
   }).join('') || '<li class="empty small">还没有记录</li>';
 }
 
 function detailFilesListHtml(p, pvId) {
-  const fs = filesOf(p.id);
-  const nIds = new Set(noticeItems(p).map((x) => x.id));
-  return fs.map((f) => `<li class="file-item ${f.id === pvId ? 'on' : ''}">
+  const nIds = new Set(logic.noticesFor(p).map((x) => x.id));
+  const fresh = new Set(p.owner_id === S.me.id ? logic.pendingOf(p).map((x) => x.id) : []);
+  const evOf = new Map(eventsOf(p.id).map((e) => [e.id, e]));
+  return filesOf(p.id).map((f) => {
+    const ev = evOf.get(f.event_id);
+    const isNew = nIds.has(f.id) || fresh.has(f.id) || nIds.has(f.event_id) || fresh.has(f.event_id);
+    const note = f.note || (ev ? `随「${kindInfo(ev.kind).label}」提交` : '');
+    return `<li class="file-item ${f.id === pvId ? 'on' : ''}">
       <button class="file-pick" data-action="pv-file" data-id="${f.id}" title="预览">
         <span class="ftype ${typeLabel(f.name).cls}">${esc(typeLabel(f.name).text)}</span>
         <span class="file-main"><span class="file-name">${esc(f.name)}</span>
-          <span class="muted small">${nIds.has(f.id) ? '<span class="badge-notice">新</span> ' : ''}${fmtSize(f.size)} · ${esc(profile(f.uploaded_by)?.name || '')} · ${relTime(f.created_at)}${f.note ? ` · ${esc(f.note)}` : ''}</span></span>
+          <span class="muted small">${isNew ? '<span class="badge-notice">新</span> ' : ''}${visTag(f, p)}${fmtSize(f.size)} · ${esc(authorName(f))} · ${relTime(f.created_at)}${note ? ` · ${esc(note)}` : ''}</span></span>
       </button>
       <span class="file-actions">
-        ${canDelFile(f, p) ? `<button class="icon-btn" data-action="edit-file-note" data-id="${f.id}" title="修改备注">${icon.edit}</button>` : ''}
+        ${canDelFile(f, p) ? `<button class="icon-btn" data-action="edit-file" data-id="${f.id}" title="修改备注${!isPartner() && p.agency_id && !f.agency_id ? ' / 可见范围' : ''}">${icon.edit}</button>` : ''}
         <button class="icon-btn" data-action="dl-file" data-id="${f.id}" title="下载">${icon.download}</button>
         ${canDelFile(f, p) ? `<button class="icon-btn subtle" data-action="del-file" data-id="${f.id}" title="删除">${icon.trash}</button>` : ''}
       </span>
-    </li>`).join('') || '<li class="empty small">还没有文件</li>';
+    </li>`;
+  }).join('') || '<li class="empty small">还没有文件</li>';
 }
 
 function resolvePvFile(p) {
@@ -712,39 +861,78 @@ function resolvePvFile(p) {
   return { fs, pvId, pvFile: fs.find((f) => f.id === pvId) || null };
 }
 
-function viewPatent(p) {
-  const editable = canEdit(p);
-  const evs = eventsOf(p.id);
-  const { fs, pvId, pvFile } = resolvePvFile(p);
+// ---- 可见范围 ----
+// 默认值：回复谁就让谁看到；老师批注、备注只给内部；提交、修改、转述意见给合作机构
+function defaultVis(p, kind, lanes = []) {
+  if (lanes.length) return lanes.some((l) => l.startsWith('a:')) ? 'shared' : 'internal';
+  if (['advisor', 'note'].includes(kind)) return 'internal';
+  return p.agency_visible || (kind === 'submit' && canEdit(p)) ? 'shared' : 'internal';
+}
+// 单独上传文件时按阶段猜：已经在和专利中心往来的给对方看，还在内部写的不给
+const defaultFileVis = (p) => {
+  const lanes = replyLanes(p);
+  if (lanes.length) return defaultVis(p, '', lanes);
+  return canEdit(p) && p.agency_visible && SUBMITTED_FLAGS.includes(flagOf(p)) ? 'shared' : 'internal';
+};
+function visSelect(p, name, value) {
+  const org = agencyName(p.agency_id);
+  const later = p.agency_visible ? '' : canEdit(p) && name === 'visibility' ? '（同时开放这篇）' : '（开放后）';
+  return `<select name="${name}" data-vis title="谁能看到"><option value="shared" ${value === 'shared' ? 'selected' : ''}>${esc(org)}可见${later}</option>
+    <option value="internal" ${value === 'internal' ? 'selected' : ''}>仅内部可见</option></select>`;
+}
 
+// 撰写人有未处理的意见时，选这次在回复谁
+function replySlotHtml(p) {
+  const lanes = p.owner_id === S.me.id ? logic.pendingLanes(p) : [];
+  if (!lanes.length) return '';
+  const on = new Set(replyLanes(p));
+  return `<div class="reply-slot"><span>${lanes.length > 1 ? '这次在回复谁（可多选，没选的会继续提醒）' : '回复'}</span>
+    ${lanes.map(({ lane, items }) => `<button type="button" class="reply-chip ${on.has(lane) ? 'on' : ''}" aria-pressed="${on.has(lane)}" data-action="toggle-reply" data-id="${p.id}" data-lane="${esc(lane)}">
+      ${on.has(lane) ? icon.check : ''}${esc(items[0].agency ? agencyName(items[0].agency) : authorName(items[0].raw))}</button>`).join('')}</div>`;
+}
+
+function composerHtml(p) {
   const kinds = kindsFor(p);
-  // 管理员看别人条目时默认选「老师批注」，自己看自己条目默认选「提交专利中心」
-  const defKind = p.owner_id === S.me.id ? 'submit' : (kinds.includes('advisor') ? 'advisor' : kinds[0]);
-  const kindOpts = kinds.map((k) => `<option value="${k}" ${k === defKind ? 'selected' : ''}>${EVENT_KINDS[k].label}</option>`).join('');
+  const mine = p.owner_id === S.me.id;
+  const editable = canEdit(p);
+  const partner = isPartner();
+  const defKind = mine ? (logic.pendingOf(p).length ? 'revise' : 'submit') : partner ? 'feedback' : kinds.includes('advisor') ? 'advisor' : kinds[0];
+  const stageOpts = (none, sel) => `<option value="">${none}</option>${STAGES.map((s) => `<option ${s.name === sel ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}`;
+  return `<form class="event-form" data-form="add-event" data-id="${p.id}">
+    <div data-reply-slot>${replySlotHtml(p)}</div>
+    <div class="ef-row">
+      <select name="kind" data-change="event-kind">${kinds.map((k) => `<option value="${k}" ${k === defKind ? 'selected' : ''}>${EVENT_KINDS[k].label}</option>`).join('')}</select>
+      <input type="date" name="happened_on" value="${today()}" required>
+      <span data-vis-slot>${recordVisHtml(p, defKind)}</span>
+    </div>
+    <textarea name="content" rows="2" placeholder="${mine ? '内容：提交了哪些材料 / 收到的意见 / 修改说明…' : partner ? '审核意见，会提醒撰写人' : '意见 / 批注内容，会同步显示在撰写人的进展记录和首页'}"></textarea>
+    <div class="ef-attach">
+      <label class="ef-attach-btn">${icon.clip}<span>顺手附带文件</span><input type="file" name="attach" multiple hidden data-change="ev-attach"></label>
+      <span class="ef-attach-name" data-attach-name></span>
+      <button type="button" class="icon-btn" data-action="clear-attach" title="移除附件" hidden style="width:22px;height:22px">${icon.x}</button>
+    </div>
+    ${editable ? '' : `<details class="ef-suggest"><summary>建议调整阶段${partner ? ' / 申请号' : ''} / 截止日期（可选）</summary><div class="ef-row">
+      <label class="inline muted small">阶段改为 <select name="s_stage">${stageOpts('不建议', '')}</select></label>
+      <label class="inline muted small">截止日期 <input type="date" name="s_due"></label>
+      ${partner ? '<label class="inline muted small">申请号 <input name="s_no" maxlength="60" placeholder="受理后填写"></label>' : ''}
+      </div><p class="muted small">由撰写人或管理员确认后生效</p></details>`}
+    <div class="ef-row">
+      ${editable ? `<label class="inline muted small">同时把阶段改为
+        <select name="stage_sync">${stageOpts('不变', stageByFlag(EVENT_KINDS[defKind].flag))}</select></label>` : '<span></span>'}
+      <button class="btn primary sm" type="submit">${icon.send}${mine ? '添加记录' : '提交意见'}</button>
+    </div>
+  </form>`;
+}
 
+function viewPatent(p) {
+  const { fs, pvId, pvFile } = resolvePvFile(p);
   return `
     <div data-detail-page="${p.id}">
       <div data-detail-top>${detailTopHtml(p)}</div>
       <div class="detail-grid ${UI.widePv ? 'wide-pv' : ''}" data-detail-grid>
         <section class="card">
-          <h2 class="sec-title in-card">进展记录 <span class="count" data-ev-count>${evs.length}</span></h2>
-          ${canAddEvent(p) ? `<form class="event-form" data-form="add-event" data-id="${p.id}">
-            <div class="ef-row">
-              <select name="kind" data-change="event-kind">${kindOpts}</select>
-              <input type="date" name="happened_on" value="${today()}" required>
-            </div>
-            <textarea name="content" rows="2" placeholder="${p.owner_id === S.me.id ? '内容：提交了哪些材料 / 收到的意见 / 修改说明…' : '意见 / 批注内容，会同步显示在撰写人的进展记录和首页'}"></textarea>
-            ${canUpload(p) ? `<div class="ef-attach">
-              <label class="ef-attach-btn">${icon.clip}<span>顺手附带文件</span><input type="file" name="attach" hidden data-change="ev-attach"></label>
-              <span class="ef-attach-name" data-attach-name></span>
-              <button type="button" class="icon-btn" data-action="clear-attach" title="移除附件" hidden style="width:22px;height:22px">${icon.x}</button>
-            </div>` : ''}
-            <div class="ef-row">
-              ${editable ? `<label class="inline muted small">同时把阶段改为
-                <select name="stage_sync"><option value="">不变</option>${STAGES.map((s) => `<option ${s.name === EVENT_KINDS[defKind].stage ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>` : '<span></span>'}
-              <button class="btn primary sm" type="submit">${icon.send}${p.owner_id === S.me.id ? '添加记录' : '提交意见'}</button>
-            </div>
-          </form>` : ''}
+          <h2 class="sec-title in-card">进展记录 <span class="count" data-ev-count>${eventsOf(p.id).length}</span></h2>
+          ${canAddEvent(p) ? composerHtml(p) : ''}
           <ul class="timeline" data-timeline>${detailTimelineHtml(p)}</ul>
         </section>
 
@@ -756,34 +944,34 @@ function viewPatent(p) {
           <div data-pv-slot>${pvFile ? pvBoxHtml(pvFile) : ''}</div>
           ${canUpload(p) ? `<label class="dropzone" data-drop="${p.id}">
             <input type="file" multiple data-change="upload" data-id="${p.id}" hidden>
-            ${icon.upload}<span data-drop-label>点击或拖拽文件上传${editable ? '' : '（批注文件）'}</span>
+            ${icon.upload}<span data-drop-label>点击或拖拽文件上传${canEdit(p) ? '' : '（批注文件）'}</span>
             <span class="muted small">单个文件 ≤ ${cfg.MAX_FILE_MB} MB</span>
             <div class="upload-prog" hidden><div class="upload-prog-bar"></div></div>
           </label>
-          <input class="file-note" placeholder="文件备注（可选，例如：说明书 v3 / 批注版）" data-file-note>` : ''}
+          <div class="file-opts"><input class="file-note" placeholder="文件备注（可选，例如：说明书 v3 / 批注版）" data-file-note>
+            <span data-file-vis-slot>${fileVisHtml(p)}</span></div>` : ''}
           <ul class="file-list" data-file-list>${detailFilesListHtml(p, pvId)}</ul>
         </section>
       </div>
     </div>`;
 }
+const recordVisHtml = (p, kind) => (!isPartner() && p.agency_id ? visSelect(p, 'visibility', defaultVis(p, kind, replyLanes(p))) : '');
+const fileVisHtml = (p) => (!isPartner() && p.agency_id ? visSelect(p, 'file_visibility', defaultFileVis(p)) : '');
 
-// 详情页局部更新：不破坏右侧预览框及其阅读滚动位置
+// 详情页局部更新：不破坏右侧预览框及其阅读滚动位置，也不清掉正在输入的内容
 function refreshDetailSoft(pid) {
   const wrap = root.querySelector(`[data-detail-page="${pid}"]`);
   const p = patent(pid);
   if (!wrap || !p) return false;
-  const top = wrap.querySelector('[data-detail-top]');
-  const tl = wrap.querySelector('[data-timeline]');
-  const evc = wrap.querySelector('[data-ev-count]');
-  const flist = wrap.querySelector('[data-file-list]');
-  const fc = wrap.querySelector('[data-files-count]');
-  if (top) top.innerHTML = detailTopHtml(p);
-  if (tl) tl.innerHTML = detailTimelineHtml(p);
-  if (evc) evc.textContent = eventsOf(p.id).length;
+  const set = (sel, html) => { const el = wrap.querySelector(sel); if (el) el.innerHTML = html; };
+  set('[data-detail-top]', detailTopHtml(p));
+  set('[data-timeline]', detailTimelineHtml(p));
+  set('[data-ev-count]', eventsOf(p.id).length);
+  refreshReply(p);
 
   const { fs, pvId, pvFile } = resolvePvFile(p);
-  if (fc) fc.textContent = fs.length;
-  if (flist) flist.innerHTML = detailFilesListHtml(p, pvId);
+  set('[data-files-count]', fs.length);
+  set('[data-file-list]', detailFilesListHtml(p, pvId));
 
   const slot = wrap.querySelector('[data-pv-slot]');
   const curBox = slot?.querySelector('[data-pv]');
@@ -801,13 +989,30 @@ function refreshDetailSoft(pid) {
   }
   return true;
 }
+// 回复对象、合作机构或开放状态变了：选择条和「可见范围」跟着更新（用户手动选过的值保留）
+function refreshReply(p) {
+  const wrap = root.querySelector(`[data-detail-page="${p.id}"]`);
+  const form = wrap?.querySelector('[data-form=add-event]');
+  if (form) form.querySelector('[data-reply-slot]').innerHTML = replySlotHtml(p);
+  const slots = [['[data-vis-slot]', form && recordVisHtml(p, form.kind.value)], ['[data-file-vis-slot]', fileVisHtml(p)]];
+  for (const [sel, html] of slots) {
+    const slot = wrap?.querySelector(sel);
+    if (!slot) continue;
+    const old = slot.querySelector('select');
+    const keep = old?.dataset.touched ? old.value : null;
+    slot.innerHTML = html;
+    const now = slot.querySelector('select');
+    if (keep && now) { now.value = keep; now.dataset.touched = '1'; }
+  }
+}
 
 // ---------- 文件预览 ----------
+// activeKind 是框里正在显示的内容：看压缩包时是包内那个文件的类型，只影响缩放按钮；
+// 「新标签页打开」针对的始终是文件本身
 function pvHeadHtml(f, full, activeKind = previewKind(f.name)) {
   const files = filesOf(f.patent_id);
   const i = files.findIndex((x) => x.id === f.id);
   const t = typeLabel(f.name);
-  const canOpenTab = activeKind === 'pdf' || activeKind === 'image';
   return `<span class="ftype ${t.cls}">${esc(t.text)}</span>
     <span class="pv-name" title="${esc(f.name)}">${esc(f.name)}</span>
     ${files.length > 1 ? `<span class="pv-nav">
@@ -818,7 +1023,7 @@ function pvHeadHtml(f, full, activeKind = previewKind(f.name)) {
       <button class="icon-btn" data-action="pv-zoom" data-d="-1" title="缩小">−</button>
       <button class="pv-zl" data-action="pv-zoom" data-d="0" title="恢复 100%">${Math.round(UI.zoom * 100)}%</button>
       <button class="icon-btn" data-action="pv-zoom" data-d="1" title="放大">+</button></span>
-    ${canOpenTab ? `<button class="icon-btn" data-action="pv-open" data-id="${f.id}" title="在新标签页打开">${icon.external}</button>` : ''}
+    ${opensInTab(f.name) ? `<button class="icon-btn" data-action="pv-open" data-id="${f.id}" title="在新标签页打开">${icon.external}</button>` : ''}
     ${full ? '' : `<button class="icon-btn" data-action="pv-full" title="全屏预览">${icon.expand}</button>`}
     <button class="icon-btn" data-action="dl-file" data-id="${f.id}" title="下载">${icon.download}</button>`;
 }
@@ -907,66 +1112,51 @@ document.addEventListener('pointerdown', (e) => {
 });
 
 // ======================= 全部条目（支持排序 + 导出 CSV + 截止日期） =======================
-const F = { q: '', owner: '', stage: '', kind: '', flag: '', sort: 'default', dir: 1 };
-const FLAGS = [['submitted', '已交专利中心'], ['done', '已完成'], ['notdone', '未完成'], ['pending', '意见待回复'], ['due', '临期 / 逾期']];
-const flagOk = (p) => {
-  switch (F.flag) {
-    case 'submitted': return isSubmitted(p);
-    case 'done': return isDone(p);
-    case 'notdone': return !isDone(p);
-    case 'pending': return newComments(p).length > 0;
-    case 'due': { const d = dueInfo(p); return !!d && d.kind !== 'normal'; }
-    default: return true;
-  }
-};
-const hasFilters = () => Boolean(F.q || F.owner || F.stage || F.kind || F.flag);
+const NO_FILTER = { q: '', owner: '', stage: '', kind: '', flag: '', agency: '' };
+const F = { ...NO_FILTER, sort: 'default', dir: 1 };
+const FLAGS = [
+  ['submitted', '已交专利中心', isSubmitted],
+  ['filed', '受理 / 审查中', (p) => ['filed', 'oa'].includes(flagOf(p))],
+  ['done', '已完成', isDone],
+  ['notdone', '未完成', (p) => !isDone(p)],
+  ['pending', '意见待回复', (p) => logic.pendingOf(p).length > 0],
+  ['due', '临期 / 逾期', isDueAlert],
+  ['blocked', '已提交但代理看不到', isBlocked],
+];
+const flagOk = (p) => { const f = FLAGS.find(([k]) => k === F.flag); return !f || f[2](p); };
+const hasFilters = () => Object.keys(NO_FILTER).some((k) => F[k]);
 
 function filteredPatents() {
   const order = new Map(S.profiles.map((p, i) => [p.id, i]));
   const q = F.q.trim().toLowerCase();
-  const list = S.patents.filter((p) => {
-    if (q) {
-      const ownerName = (profile(p.owner_id)?.name || '').toLowerCase();
-      if (!p.title.toLowerCase().includes(q)
-        && !(p.description || '').toLowerCase().includes(q)
-        && !ownerName.includes(q)) return false;
-    }
-    return (!F.owner || p.owner_id === F.owner)
-      && (!F.stage || p.stage === F.stage)
-      && (!F.kind || p.kind === F.kind)
-      && flagOk(p);
-  });
+  const hit = (p) => [p.title, p.description, p.application_no, profile(p.owner_id)?.name, p.agency_id && agencyName(p.agency_id)]
+    .some((x) => String(x || '').toLowerCase().includes(q));
+  const list = S.patents.filter((p) => (!q || hit(p))
+    && (!F.owner || p.owner_id === F.owner)
+    && (!F.stage || p.stage === F.stage)
+    && (!F.kind || p.kind === F.kind)
+    && (!F.agency || (F.agency === '-' ? !p.agency_id : p.agency_id === F.agency))
+    && flagOk(p));
 
-  const dir = F.dir;
-  return list.sort((a, b) => {
-    if (F.sort === 'progress') return (a.progress - b.progress) * dir;
-    if (F.sort === 'stage') return (stageRank(a.stage) - stageRank(b.stage)) * dir;
-    if (F.sort === 'submit') {
-      const sa = firstEvent(a.id, 'submit')?.happened_on || '';
-      const sb = firstEvent(b.id, 'submit')?.happened_on || '';
-      if (!sa && !sb) return 0;
-      if (!sa) return 1;
-      if (!sb) return -1;
-      return sa.localeCompare(sb) * dir;
-    }
-    if (F.sort === 'due') {
-      const da = a.due_date || '';
-      const db = b.due_date || '';
-      if (!da && !db) return 0;
-      if (!da) return 1;
-      if (!db) return -1;
-      return da.localeCompare(db) * dir;
-    }
-    if (F.sort === 'files') return (filesOf(a.id).length - filesOf(b.id).length) * dir;
-    if (F.sort === 'owner') return (profile(a.owner_id)?.name || '').localeCompare(profile(b.owner_id)?.name || '', 'zh-CN') * dir;
-    return ((order.get(a.owner_id) ?? 0) - (order.get(b.owner_id) ?? 0)) || String(a.created_at).localeCompare(String(b.created_at));
-  });
+  // 空值永远排在最后，不受升降序影响
+  const text = (get) => (a, b) => {
+    const x = get(a) || ''; const y = get(b) || '';
+    return !x || !y ? (x ? -1 : y ? 1 : 0) : x.localeCompare(y, 'zh-CN') * F.dir;
+  };
+  const num = (get) => (a, b) => (get(a) - get(b)) * F.dir;
+  const by = {
+    progress: num((p) => p.progress), stage: num((p) => stageRank(p.stage)), files: num((p) => filesOf(p.id).length),
+    submit: text((p) => firstEvent(p.id, 'submit')?.happened_on), due: text((p) => p.due_date),
+    owner: text((p) => profile(p.owner_id)?.name), agency: text((p) => p.agency_id && agencyName(p.agency_id)),
+  }[F.sort];
+  return list.sort(by || ((a, b) => ((order.get(a.owner_id) ?? 0) - (order.get(b.owner_id) ?? 0)) || ts(a.created_at) - ts(b.created_at)));
 }
 
 function viewAll() {
   const sel = (key, opts, label) =>
     `<select data-filter="${key}"><option value="">${label}</option>${opts.map(([v, t]) => `<option value="${esc(v)}" ${F[key] === v ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
-  const owners = S.profiles.filter((p) => patentsOf(p.id).length || p.show_on_board);
+  const owners = S.profiles.filter((p) => patentsOf(p.id).length || boardMembers().includes(p));
+  const orgs = S.agencies.length > 0;
   const sortTh = (key, label, cls = '') => {
     const on = F.sort === key;
     const sc = on ? (F.dir === 1 ? 'sort-asc' : 'sort-desc') : '';
@@ -982,11 +1172,12 @@ function viewAll() {
       </div>
     </div>
     <div class="filters">
-      <label class="search">${icon.search}<input data-filter="q" placeholder="搜索名称、说明或撰写人" value="${esc(F.q)}"></label>
+      <label class="search">${icon.search}<input data-filter="q" placeholder="搜索名称、说明、撰写人或申请号" value="${esc(F.q)}"></label>
       ${sel('owner', owners.map((p) => [p.id, p.name]), '全部撰写人')}
       ${sel('stage', STAGES.map((s) => [s.name, s.name]), '全部阶段')}
       ${sel('kind', KINDS.map((k) => [k, k]), '全部类型')}
-      ${sel('flag', FLAGS, '全部状态')}
+      ${orgs ? sel('agency', [...S.agencies.map((a) => [a.id, a.name]), ['-', '未分配机构']], '全部机构') : ''}
+      ${sel('flag', FLAGS.filter(([k]) => k !== 'blocked' || orgs), '全部状态')}
       <button class="btn ghost sm" data-action="clear-filters" ${hasFilters() ? '' : 'hidden'}>清空筛选</button>
     </div>
     <div class="card table-card"><table class="table">
@@ -996,6 +1187,7 @@ function viewAll() {
         ${sortTh('owner', '撰写人')}
         ${sortTh('progress', '进度')}
         ${sortTh('stage', '阶段')}
+        ${orgs ? sortTh('agency', '合作机构') : ''}
         ${sortTh('submit', '提交时间')}
         ${sortTh('due', '截止日期')}
         <th>最近意见</th>
@@ -1006,47 +1198,57 @@ function viewAll() {
 
 function tableRows() {
   const list = filteredPatents();
+  const orgs = S.agencies.length > 0;
+  const none = '<span class="muted">—</span>';
   queueMicrotask(() => {
     const c = root.querySelector('[data-count]');
     if (c) c.textContent = `当前显示 ${list.length} 条`;
     const clr = root.querySelector('[data-action=clear-filters]');
     if (clr) clr.hidden = !hasFilters();
   });
-  if (!list.length) return '<tr><td colspan="9" class="empty">没有匹配的条目</td></tr>';
+  if (!list.length) return `<tr><td colspan="${orgs ? 10 : 9}" class="empty">没有匹配的条目</td></tr>`;
   return list.map((p, i) => {
     const sub = firstEvent(p.id, 'submit');
-    const fb = eventsOf(p.id).find((e) => isReviewComment(e, p));
-    const due = dueInfo(p);
+    const op = lastOpinion(p);
     return `<tr data-href="#/patent/${p.id}" class="${isDone(p) ? 'done' : ''}">
       <td class="num muted">${i + 1}</td>
       <td class="t-title">
         <span class="tag sm">${esc(p.kind)}</span>${isDone(p) ? `<span class="done-ic">${icon.check}</span>` : ''}<a class="t-title-link" href="#/patent/${p.id}">${esc(p.title)}</a> ${pendingBadge(p)}${noticeBadge(p)}
+        ${p.application_no ? `<span class="t-sub">${esc(p.application_no)}</span>` : ''}
       </td>
       <td class="nowrap">${esc(profile(p.owner_id)?.name || '')}</td>
       <td class="t-prog">${bar(p.progress, 'thin')}<span>${p.progress}%</span></td>
       <td>${pill(p.stage)}</td>
-      <td class="nowrap">${sub ? fmtDate(sub.happened_on) : '<span class="muted">—</span>'}</td>
-      <td class="nowrap">${p.due_date ? (due && due.kind !== 'normal' ? `${dueAlertBadge(p)}` : fmtDate(p.due_date)) : '<span class="muted">—</span>'}</td>
-      <td class="t-fb">${fb ? `<span class="nowrap">${fmtDate(fb.happened_on)} · ${esc(profile(fb.author_id)?.name || '')}</span><span class="muted fb-txt">${esc(fb.content)}</span>` : '<span class="muted">—</span>'}</td>
+      ${orgs ? `<td class="nowrap">${p.agency_id ? `${esc(agencyName(p.agency_id))}${p.agency_visible ? '' : ' <span class="vis">未开放</span>'}` : none}</td>` : ''}
+      <td class="nowrap">${sub ? fmtDate(sub.happened_on) : none}</td>
+      <td class="nowrap">${p.due_date ? dueAlertBadge(p) || fmtDate(p.due_date) : none}</td>
+      <td class="t-fb">${op ? `<span class="nowrap">${fmtDate(itemDate(op))} · ${esc(authorName(op.raw))}</span><span class="muted fb-txt">${esc(itemText(op))}</span>` : none}</td>
       <td class="num">${filesOf(p.id).length || '<span class="muted">0</span>'}</td>
     </tr>`;
   }).join('');
 }
 
+// 以 = + - @ 开头的内容会被 Excel 当成公式执行，前面加单引号变成普通文本
+const csvCell = (v) => {
+  let s = String(v ?? '');
+  if (typeof v !== 'number' && /^[\s\u200b\ufeff]*[=+\-@＝＋－＠\t\r]/.test(s)) s = `'${s}`;
+  return `"${s.replace(/"/g, '""')}"`;
+};
 function exportCsv() {
   const list = filteredPatents();
   if (!list.length) return toast('当前没有可导出的条目', 'error');
-  const cell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const header = ['序号', '类型', '名称', '撰写人', '进度(%)', '阶段', '首次提交', '截止日期', '文件数', '最近意见', '说明'];
-  const rows = list.map((p, i) => {
-    const sub = firstEvent(p.id, 'submit');
-    const fb = eventsOf(p.id).find((e) => isReviewComment(e, p));
-    const fbTxt = fb ? `${fmtDate(fb.happened_on)} ${profile(fb.author_id)?.name || ''}：${fb.content}` : '';
-    return [i + 1, p.kind, p.title, profile(p.owner_id)?.name || '', p.progress, p.stage,
-      sub ? fmtDate(sub.happened_on) : '', p.due_date ? fmtDate(p.due_date) : '', filesOf(p.id).length, fbTxt, p.description || ''].map(cell).join(',');
-  });
-  const csv = '\uFEFF' + [header.map(cell).join(','), ...rows].join('\r\n');
-  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  const orgs = S.agencies.length > 0;
+  const cols = [
+    ['序号', (p, i) => i + 1], ['类型', (p) => p.kind], ['名称', (p) => p.title], ['撰写人', (p) => profile(p.owner_id)?.name || ''],
+    ['进度(%)', (p) => p.progress], ['阶段', (p) => p.stage],
+    ...(orgs ? [['合作机构', (p) => (p.agency_id ? agencyName(p.agency_id) + (p.agency_visible ? '' : '（未开放）') : '')]] : []),
+    ['申请号 / 登记号', (p) => p.application_no || ''],
+    ['首次提交', (p) => firstEvent(p.id, 'submit')?.happened_on || ''], ['截止日期', (p) => p.due_date || ''], ['文件数', (p) => filesOf(p.id).length],
+    ['最近意见', (p) => { const o = lastOpinion(p); return o ? `${fmtDate(itemDate(o))} ${authorName(o.raw)}：${itemText(o)}` : ''; }],
+    ['说明', (p) => p.description || ''],
+  ];
+  const lines = [cols.map(([h]) => csvCell(h)), ...list.map((p, i) => cols.map(([, get]) => csvCell(get(p, i))))];
+  const url = URL.createObjectURL(new Blob(['\uFEFF' + lines.map((l) => l.join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
   const a = document.createElement('a');
   a.href = url;
   a.download = `专利进度_${today()}.csv`;
@@ -1059,63 +1261,117 @@ function exportCsv() {
 
 // ======================= 管理 =======================
 function viewAdmin(tab) {
-  tab = ['accounts', 'roster', 'roles', 'settings'].includes(tab) ? tab : 'accounts';
-  const tabs = [['accounts', '账号'], ['roster', '人员名单'], ['roles', '角色与权限'], ['settings', '注册设置']]
-    .map(([k, l]) => `<a href="#/admin/${k}" class="${tab === k ? 'on' : ''}">${l}</a>`).join('');
-  const body = { accounts: adminAccounts, roster: adminRoster, roles: adminRoles, settings: adminSettings }[tab]();
+  const tabs = [
+    ...(can('manage') ? [['accounts', '账号', adminAccounts], ['roster', '人员名单', adminRoster], ['agencies', '合作机构', adminAgencies], ['roles', '角色与权限', adminRoles]] : []),
+    ...(can('edit_all') ? [['trash', `回收站${S.trash.length ? ` ${S.trash.length}` : ''}`, adminTrash]] : []),
+    ...(can('manage') ? [['settings', '设置', adminSettings]] : []),
+  ];
+  const cur = tabs.find(([k]) => k === tab) || tabs[0];
   return `<div class="page-head"><div><h1>管理</h1><p class="muted">修改后自动保存</p></div></div>
-    <div class="tabs">${tabs}</div>${body}`;
+    <div class="tabs">${tabs.map(([k, l]) => `<a href="#/admin/${k}" class="${cur[0] === k ? 'on' : ''}">${l}</a>`).join('')}</div>${cur[2]()}`;
 }
 
-const roleSelect = (name, value, attrs = '') =>
-  `<select name="${name}" ${attrs}>${S.roles.map((r) => `<option value="${esc(r.key)}" ${r.key === value ? 'selected' : ''}>${esc(r.label)}</option>`).join('')}</select>`;
+// 「身份」= 课题组里的某个角色，或某家合作机构的成员，用同一个下拉框选
+const identityOf = (x) => (x.agency_id ? `agency:${x.agency_id}` : x.role);
+const parseIdentity = (v) => (v.startsWith('agency:') ? { role: 'agency', agency_id: v.slice(7) } : { role: v, agency_id: null });
+const identityLabel = (x) => (x.agency_id ? agencyName(x.agency_id) : roleOf(x).label);
+function identitySelect(value, { orgs = true, attrs = '' } = {}) {
+  const opt = (v, t) => `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(t)}</option>`;
+  const list = S.agencies.filter((a) => a.is_active || value === `agency:${a.id}`);
+  return `<select name="identity" ${attrs}><optgroup label="课题组">${S.roles.filter((r) => r.key !== 'agency').map((r) => opt(r.key, r.label)).join('')}</optgroup>
+    ${orgs && list.length ? `<optgroup label="合作机构">${list.map((a) => opt(`agency:${a.id}`, a.name)).join('')}</optgroup>` : ''}</select>`;
+}
 
 function adminAccounts() {
+  const rank = (p) => (p.is_active ? 0 : 2) + (p.agency_id ? 1 : 0);
+  const list = S.profiles.slice().sort((a, b) => rank(a) - rank(b));
   return `
-    <div class="toolbar"><p class="muted small">已有账号的成员。取消「首页显示」只是不在总览里显示成员卡片，TA 的条目仍在「全部条目」里。</p>
+    <div class="toolbar"><p class="muted small">「身份」决定能看什么、能做什么。选了合作机构的账号只能看到交给那家机构的条目。取消「首页显示」只是不显示成员卡片，条目仍在「全部条目」里。</p>
       <button class="btn primary" data-action="create-account">${icon.plus}新建账号</button></div>
     <div class="card table-card"><table class="table admin-table">
-      <thead><tr><th></th><th>显示名</th><th>用户名</th><th>角色</th><th>首页显示</th><th>排序</th><th class="num">条目</th><th></th></tr></thead>
-      <tbody>${S.profiles.map((p) => `<tr data-profile="${p.id}">
+      <thead><tr><th></th><th>显示名</th><th>用户名</th><th>身份</th><th>首页显示</th><th>排序</th><th class="num">条目</th><th></th></tr></thead>
+      <tbody>${list.map((p) => {
+        const self = p.id === S.me.id;
+        return `<tr data-profile="${p.id}" class="${p.is_active ? '' : 'off'}">
         <td>${avatar(p, 'sm')}</td>
         <td><input name="name" value="${esc(p.name)}"></td>
-        <td class="muted nowrap">${esc(p.username || '—')}</td>
-        <td>${roleSelect('role', p.role)}</td>
-        <td><input type="checkbox" name="show_on_board" ${p.show_on_board ? 'checked' : ''}></td>
-        <td><input type="number" name="sort_order" value="${p.sort_order}" class="w-num"></td>
-        <td class="num">${patentsOf(p.id).length}</td>
+        <td class="muted nowrap">${esc(p.username || '—')}${p.is_active ? '' : ' <span class="status">已停用</span>'}</td>
+        <td>${identitySelect(identityOf(p), { orgs: !self })}</td>
+        <td>${p.agency_id ? '<span class="muted">—</span>' : `<input type="checkbox" name="show_on_board" ${p.show_on_board ? 'checked' : ''}>`}</td>
+        <td>${p.agency_id ? '<span class="muted">—</span>' : `<input type="number" name="sort_order" value="${p.sort_order}" class="w-num">`}</td>
+        <td class="num">${patentsOf(p.id).length || '<span class="muted">0</span>'}</td>
         <td class="nowrap">
-          <button class="btn sm ghost" data-action="reset-pw" data-id="${p.id}">重置密码</button>
-          <button class="icon-btn subtle" data-action="del-member" data-id="${p.id}" title="删除成员">${icon.trash}</button></td>
-      </tr>`).join('')}</tbody></table></div>`;
+          ${p.is_active ? `<button class="btn sm ghost" data-action="reset-pw" data-id="${p.id}">重置密码</button>` : `<button class="btn sm" data-action="enable-account" data-id="${p.id}">启用</button>`}
+          ${self ? '' : `<button class="icon-btn subtle" data-action="del-member" data-id="${p.id}" title="停用 / 删除账号">${icon.trash}</button>`}</td>
+      </tr>`;
+      }).join('')}</tbody></table></div>`;
 }
 
 function adminRoster() {
   const list = S.roster.slice().sort((a, b) => (a.user_id ? 1 : 0) - (b.user_id ? 1 : 0) || String(a.created_at).localeCompare(String(b.created_at)));
+  const status = (r) => {
+    const acc = profile(r.user_id);
+    if (acc) return `<span class="status ok">已注册</span> <a href="${acc.agency_id ? '#/admin/accounts' : `#/member/${acc.id}`}" class="muted small">${esc(acc.username || '')}${acc.name === r.name ? '' : ` · 显示名 ${esc(acc.name)}`}</a>`;
+    if (r.locked) return '<span class="status lock">已锁定</span> <span class="muted small">不能自助注册</span>';
+    return r.agency_id ? '<span class="status">待开通</span> <span class="muted small">只能由管理员开通</span>' : '<span class="status">未注册</span>';
+  };
   return `
     <div class="card roster-add">
       <form class="roster-form" data-form="roster-add">
         <input name="name" placeholder="姓名" required>
         <input name="aliases" placeholder="别名（可选，多个用逗号或空格分隔）">
-        ${roleSelect('role', 'student')}
+        ${identitySelect('student')}
         <button class="btn primary" type="submit">${icon.plus}加入名单</button>
         <button class="btn" type="button" data-action="roster-import">批量导入</button>
       </form>
-      <p class="muted small">名单里的人可以在登录页自己「注册账号」（输入姓名或任一别名即可匹配）；也可以点「开通账号」由你直接设置用户名和密码。「初始角色」是注册时获得的角色，注册后在「账号」里调整。</p>
+      <p class="muted small">课题组成员可以在登录页自己「注册账号」（输入姓名或任一别名即可匹配），也可以点「开通账号」由你直接设置用户名和密码。代理机构的人只能由你开通。账号被删除后，名单记录会自动锁定，防止对方自己重新注册。</p>
     </div>
     <div class="card table-card"><table class="table admin-table">
-      <thead><tr><th>姓名</th><th>别名</th><th>初始角色</th><th>状态</th><th></th></tr></thead>
-      <tbody>${list.map((r) => {
-        const acc = profile(r.user_id);
-        return `<tr data-roster="${r.id}">
+      <thead><tr><th>姓名</th><th>别名</th><th>身份</th><th>状态</th><th></th></tr></thead>
+      <tbody>${list.map((r) => `<tr data-roster="${r.id}">
           <td><input name="name" value="${esc(r.name)}"></td>
           <td><input name="aliases" value="${esc(r.aliases.join('，'))}" placeholder="无"></td>
-          <td>${roleSelect('role', r.role)}</td>
-          <td class="nowrap">${acc ? `<span class="status ok">已注册</span> <a href="#/member/${acc.id}" class="muted small">${esc(acc.username || acc.name)}</a>` : '<span class="status">未注册</span>'}</td>
-          <td class="nowrap">${acc ? '' : `<button class="btn sm" data-action="create-account" data-roster="${r.id}">开通账号</button>
+          <td>${r.user_id ? `<span class="muted nowrap" title="已注册的在「账号」里改">${esc(identityLabel(profile(r.user_id) || r))}</span>` : identitySelect(identityOf(r))}</td>
+          <td class="nowrap">${status(r)}</td>
+          <td class="nowrap">${r.user_id ? '' : `${r.locked ? `<button class="btn sm ghost" data-action="unlock-roster" data-id="${r.id}">解除锁定</button>` : ''}
+            <button class="btn sm" data-action="create-account" data-roster="${r.id}">开通账号</button>
             <button class="icon-btn subtle" data-action="del-roster" data-id="${r.id}" title="移出名单">${icon.trash}</button>`}</td>
+        </tr>`).join('') || '<tr><td colspan="5" class="empty">名单为空</td></tr>'}</tbody></table></div>`;
+}
+
+function adminAgencies() {
+  const people = (id) => S.profiles.filter((p) => p.agency_id === id);
+  const items = (id) => S.patents.filter((p) => p.agency_id === id);
+  const blocked = S.patents.filter(isBlocked).length;
+  return `
+    <div class="card perm-help">
+      <b>怎么用</b>
+      <ol>
+        <li>新建合作机构。</li>
+        <li>在「账号」里把代理的账号的「身份」改成这家机构；还没有账号的，点「新建账号」时直接选机构。</li>
+        <li>点「分配条目」，把交给这家机构的条目选上。没分配的条目，任何代理都看不到。</li>
+      </ol>
+      <p class="muted small">机构之间互相看不到；机构也看不到内部批注、备注、「说明」和你们的成员名单。这里的联系方式和备注同样不会给机构看。</p>
+    </div>
+    <div class="toolbar"><span class="muted small">${blocked && S.agencies.length ? `还有 <a class="link" href="#/all/blocked">${blocked} 篇</a>已交专利中心但代理看不到` : ''}</span>
+      <button class="btn primary" data-action="add-agency">${icon.plus}新建合作机构</button></div>
+    <div class="card table-card"><table class="table admin-table">
+      <thead><tr><th>机构名称</th><th>联系方式</th><th>内部备注</th><th>账号</th><th class="num">条目</th><th></th></tr></thead>
+      <tbody>${S.agencies.map((a) => {
+        const ps = people(a.id);
+        const used = ps.length || items(a.id).length || S.trash.some((p) => p.agency_id === a.id) || S.roster.some((r) => r.agency_id === a.id) || S.events.some((e) => e.agency_id === a.id);
+        return `<tr data-agency="${a.id}" class="${a.is_active ? '' : 'off'}">
+          <td><input name="name" value="${esc(a.name)}"></td>
+          <td><input name="contact" value="${esc(a.contact)}" placeholder="联系人 / 电话 / 邮箱"></td>
+          <td><input name="note" value="${esc(a.note)}" placeholder="仅内部可见"></td>
+          <td>${ps.map((p) => `<span class="tag">${esc(p.name)}${p.is_active ? '' : '（停用）'}</span>`).join('') || '<span class="muted small">还没有账号</span>'}${a.is_active ? '' : '<span class="status">已停用</span>'}</td>
+          <td class="num">${items(a.id).length || '<span class="muted">0</span>'}</td>
+          <td class="nowrap">
+            ${a.is_active ? `<button class="btn sm" data-action="bulk-assign" data-id="${a.id}">分配条目</button>` : ''}
+            <button class="btn sm ghost" data-action="toggle-agency" data-id="${a.id}">${a.is_active ? '停用' : '启用'}</button>
+            ${used ? '' : `<button class="icon-btn subtle" data-action="del-agency" data-id="${a.id}" title="删除">${icon.trash}</button>`}</td>
         </tr>`;
-      }).join('') || '<tr><td colspan="5" class="empty">名单为空</td></tr>'}</tbody></table></div>`;
+      }).join('') || '<tr><td colspan="6" class="empty">还没有合作机构</td></tr>'}</tbody></table></div>`;
 }
 
 function adminRoles() {
@@ -1123,45 +1379,84 @@ function adminRoles() {
     <div class="card perm-help">
       <b>权限说明</b>（角色 = 若干权限的组合，可以自由新建，例如「老师（管理员）」= 可审核 + 可管理）
       <ul>${PERMS.map(([, l, d]) => `<li><b>${l}</b>：${d}</li>`).join('')}
-        <li><b>所有登录的人</b>都能查看全部条目、记录，下载文件</li></ul>
+        <li><b>课题组所有人</b>都能查看全部条目、记录，下载文件；<b>代理机构</b>只能看到交给它的条目里标为「共享」的内容</li></ul>
     </div>
     <div class="toolbar"><span></span><button class="btn primary" data-action="add-role">${icon.plus}新建角色</button></div>
     <div class="card table-card"><table class="table admin-table roles-table">
       <thead><tr><th>角色名称</th><th>说明</th>${PERMS.map(([, l]) => `<th class="c">${l}</th>`).join('')}<th class="c" title="新注册的账号默认在首页显示">默认上首页</th><th class="num">人数</th><th></th></tr></thead>
       <tbody>${S.roles.map((r) => {
         const n = S.profiles.filter((p) => p.role === r.key).length;
+        const org = r.key === 'agency';   // 代理机构：权限由数据库锁死，只能决定能不能提意见
         return `<tr data-role="${esc(r.key)}">
           <td><input name="label" value="${esc(r.label)}"></td>
           <td><input name="description" value="${esc(r.description || '')}" placeholder="职责说明"></td>
-          ${PERMS.map(([k]) => `<td class="c"><input type="checkbox" name="${k}" ${r[k] ? 'checked' : ''}></td>`).join('')}
-          <td class="c"><input type="checkbox" name="on_board" ${r.on_board ? 'checked' : ''}></td>
+          ${PERMS.map(([k]) => `<td class="c"><input type="checkbox" name="${k}" ${r[k] ? 'checked' : ''} ${org && k !== 'can_comment' ? 'disabled title="代理机构不能拥有这项权限"' : ''}></td>`).join('')}
+          <td class="c"><input type="checkbox" name="on_board" ${r.on_board ? 'checked' : ''} ${org ? 'disabled' : ''}></td>
           <td class="num">${n}</td>
-          <td>${n || S.roster.some((x) => x.role === r.key) ? '' : `<button class="icon-btn subtle" data-action="del-role" data-id="${esc(r.key)}" title="删除角色">${icon.trash}</button>`}</td>
+          <td>${org || n || S.roster.some((x) => x.role === r.key) ? '' : `<button class="icon-btn subtle" data-action="del-role" data-id="${esc(r.key)}" title="删除角色">${icon.trash}</button>`}</td>
         </tr>`;
       }).join('')}</tbody></table></div>`;
 }
 
+function adminTrash() {
+  const list = S.trash.slice().sort((a, b) => ts(b.deleted_at) - ts(a.deleted_at));
+  return `<div class="toolbar"><p class="muted small">删除的条目先放在这里，记录、意见和文件都还在，可以恢复。「彻底删除」会连同文件一起清掉，无法找回。</p></div>
+    <div class="card table-card"><table class="table admin-table">
+      <thead><tr><th>名称</th><th>撰写人</th><th>阶段</th><th>删除人</th><th>删除时间</th><th class="num">文件</th><th></th></tr></thead>
+      <tbody>${list.map((p) => `<tr>
+        <td class="t-title"><span class="tag sm">${esc(p.kind)}</span>${esc(p.title)}</td>
+        <td class="nowrap">${esc(profile(p.owner_id)?.name || '')}</td><td>${pill(p.stage, 'sm')}</td>
+        <td class="nowrap">${esc(profile(p.deleted_by)?.name || '—')}</td><td class="nowrap">${relTime(p.deleted_at)}</td>
+        <td class="num">${filesOf(p.id).length}</td>
+        <td class="nowrap"><button class="btn sm" data-action="restore" data-id="${p.id}">恢复</button>
+          <button class="btn sm ghost danger-text" data-action="purge" data-id="${p.id}">彻底删除</button></td>
+      </tr>`).join('') || '<tr><td colspan="7" class="empty">回收站是空的</td></tr>'}</tbody></table></div>`;
+}
+
 function adminSettings() {
+  const code = setting('register_code');
   return `<div class="card settings-card">
     <form class="form" data-form="settings">
       <label class="field"><span>注册码</span>
-        <input name="register_code" value="${esc(setting('register_code'))}" placeholder="留空 = 不需要注册码" autocomplete="off">
-        <em class="hint">网站是公开的，设置注册码后，名单内的人注册时还需输入这个码，防止外人冒名注册。管理员直接开通账号不受影响。</em></label>
+        <input name="register_code" value="${esc(code)}" placeholder="留空 = 不需要注册码" autocomplete="off">
+        <em class="hint ${code ? '' : 'bad'}">${code ? '' : '还没有设置。'}网站是公开的，设置后，名单内的人注册时要先填对这个码才能核对姓名，防止外人试探名单或冒名注册。管理员直接开通账号不受影响。</em></label>
       <div><button class="btn primary" type="submit">保存</button></div>
     </form>
     <hr>
-    <div class="svc-row"><div><b>账号服务</b><p class="muted small">注册、管理员建号、重置密码依赖 Supabase Edge Function「account」，部署方法见 README。</p></div>
+    <div class="svc-row"><div><b>账号服务</b><p class="muted small">注册、姓名登录、管理员建号、重置密码依赖 Supabase Edge Function「account」，部署方法见 README。</p></div>
       <button class="btn" data-action="check-service">检测</button></div>
+    ${can('edit_all') ? `<hr>
+    <div class="svc-row"><div><b>存储空间</b><p class="muted small" data-usage>查看已用空间，清理上传中断留下的残留文件。</p></div>
+      <button class="btn" data-action="check-storage">查看</button></div>` : ''}
   </div>`;
 }
 
 // ======================= 弹窗表单 =======================
+// 统一处理「提交 → 按钮变忙 → 成功后关闭」
+function onSubmit(m, close, text, fn) {
+  const form = m.querySelector('form');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector('[type=submit]');
+    if (btn.disabled) return;
+    busy(btn, true, text);
+    let ok = false;
+    try { ok = await fn(new FormData(form), form); } catch (err) { handleErr(err); }
+    busy(btn, false);
+    if (ok) close();
+  });
+}
+const formActions = (ok, cls = 'primary') =>
+  `<div class="modal-actions"><button type="button" class="btn ghost" data-close>取消</button><button class="btn ${cls}" type="submit">${ok}</button></div>`;
+
 function patentForm(p = null, ownerId = null) {
   const owner = p?.owner_id || ownerId || S.me.id;
-  const owners = S.profiles.filter((m) => roleOf(m).can_own || m.id === owner);
+  const owners = S.profiles.filter((m) => canBeOwner(m) || m.id === owner);
   const ownerSel = can('edit_all')
     ? `<select name="owner_id">${owners.map((m) => `<option value="${m.id}" ${m.id === owner ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>`
     : `<select name="owner_id" disabled><option value="${S.me.id}">${esc(S.me.name)}</option></select>`;
+  const orgs = !p && canAssign() ? activeAgencies() : [];
+  const stage = p?.stage || STAGES[0].name;
   openModal({
     title: p ? '编辑条目' : '新建条目',
     wide: true,
@@ -1170,19 +1465,19 @@ function patentForm(p = null, ownerId = null) {
       <div class="form-row">
         <label class="field"><span>类型</span><select name="kind">${KINDS.map((k) => `<option ${k === (p?.kind || KINDS[0]) ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select></label>
         <label class="field"><span>撰写人</span>${ownerSel}</label>
+        ${orgs.length ? `<label class="field"><span>合作机构</span><select name="agency_id"><option value="">先不分配</option>${orgs.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></label>` : ''}
       </div>
       <div class="form-row">
         <label class="field"><span>撰写进度（%）</span><input type="number" name="progress" min="0" max="100" step="5" value="${p?.progress ?? 0}"></label>
-        <label class="field"><span>当前阶段</span><select name="stage">${STAGES.map((s) => `<option ${s.name === (p?.stage || STAGES[0].name) ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
+        <label class="field"><span>当前阶段</span><select name="stage">${stageOf(stage).color && STAGES.some((s) => s.name === stage) ? '' : `<option selected>${esc(stage)}</option>`}${STAGES.map((s) => `<option ${s.name === stage ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label>
         <label class="field"><span>截止日期</span><input type="date" name="due_date" value="${p?.due_date || ''}"></label>
       </div>
-      <label class="field"><span>说明（可选）</span><textarea name="description" rows="3" placeholder="例如：对应课题、合作单位、注意事项">${esc(p?.description || '')}</textarea></label>
-      <div class="modal-actions"><button type="button" class="btn ghost" data-close>取消</button><button class="btn primary" type="submit">${p ? '保存' : '创建'}</button></div>
+      <label class="field"><span>申请号 / 登记号（受理后填写）</span><input name="application_no" maxlength="60" value="${esc(p?.application_no || '')}"></label>
+      <label class="field"><span>说明（可选${S.agencies.length ? '，仅课题组可见' : ''}）</span><textarea name="description" rows="3" placeholder="例如：对应课题、合作单位、注意事项">${esc(p?.description || '')}</textarea></label>
+      ${formActions(p ? '保存' : '创建')}
     </form>`,
     onMount(m, close) {
-      m.querySelector('form').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const fd = new FormData(e.target);
+      onSubmit(m, close, '保存中…', async (fd) => {
         const data = {
           title: fd.get('title').trim(),
           kind: fd.get('kind'),
@@ -1190,27 +1485,30 @@ function patentForm(p = null, ownerId = null) {
           progress: clamp(parseInt(fd.get('progress'), 10) || 0, 0, 100),
           stage: fd.get('stage'),
           due_date: fd.get('due_date') || null,
+          application_no: fd.get('application_no').trim(),
           description: fd.get('description').trim(),
+          ...(fd.get('agency_id') ? { agency_id: fd.get('agency_id') } : {}),
         };
-        if (!data.title) return toast('请填写名称', 'error');
-        const btn = e.target.querySelector('[type=submit]');
-        busy(btn, true, '保存中…');
+        if (!data.title) { toast('请填写名称', 'error'); return false; }
         let created;
         const ok = await run(async () => {
           if (p) await api.updatePatent(p.id, data);
           else created = await api.createPatent(data);
         }, p ? '已保存' : '已创建', { softDetail: p?.id || null });
-        busy(btn, false);
-        if (ok) { close(); if (created) location.hash = `#/patent/${created.id}`; }
+        if (ok && created) location.hash = `#/patent/${created.id}`;
+        return ok;
       });
     },
   });
 }
 
+const visField = (p, value) => `<label class="field"><span>谁能看到</span>${visSelect(p, 'visibility', value)}</label>`;
+
 function editEventForm(ev, p) {
   const kinds = kindsFor(p);
   const kindOpts = (kinds.includes(ev.kind) ? kinds : [ev.kind, ...kinds])
-    .map((k) => `<option value="${k}" ${k === ev.kind ? 'selected' : ''}>${esc((EVENT_KINDS[k] || EVENT_KINDS.note).label)}</option>`).join('');
+    .map((k) => `<option value="${k}" ${k === ev.kind ? 'selected' : ''}>${esc(kindInfo(k).label)}</option>`).join('');
+  const vis = !isPartner() && p.agency_id && !ev.agency_id;
   openModal({
     title: '编辑进展记录',
     body: `<form class="form">
@@ -1219,44 +1517,152 @@ function editEventForm(ev, p) {
         <label class="field"><span>日期</span><input type="date" name="happened_on" value="${fmtDate(ev.happened_on)}" required></label>
       </div>
       <label class="field"><span>内容</span><textarea name="content" rows="4">${esc(ev.content || '')}</textarea></label>
-      <div class="modal-actions"><button type="button" class="btn ghost" data-close>取消</button><button class="btn primary" type="submit">保存</button></div>
+      ${vis ? visField(p, ev.visibility) : ''}
+      ${formActions('保存')}
     </form>`,
     onMount(m, close) {
-      m.querySelector('form').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const fd = new FormData(e.target);
+      onSubmit(m, close, '保存中…', async (fd) => {
         const kind = fd.get('kind');
         const content = fd.get('content').trim();
-        if (!content && kind !== 'submit') return toast('请填写内容', 'error');
-        const btn = e.target.querySelector('[type=submit]');
-        busy(btn, true, '保存中…');
-        const ok = await run(() => api.updateEvent(ev.id, {
-          kind, content, happened_on: fd.get('happened_on') || today(),
+        if (!content && kind !== 'submit') { toast('请填写内容', 'error'); return false; }
+        return run(() => api.updateEvent(ev.id, {
+          kind, content, happened_on: fd.get('happened_on') || today(), ...(vis ? { visibility: fd.get('visibility') } : {}),
         }), '记录已更新', { softDetail: p.id });
-        busy(btn, false);
-        if (ok) close();
       });
     },
   });
 }
 
-function editFileNoteForm(f) {
+function editFileForm(f) {
+  const p = patent(f.patent_id);
+  const vis = !isPartner() && p?.agency_id && !f.agency_id;
   openModal({
-    title: '修改文件备注',
+    title: vis ? '文件备注与可见范围' : '修改文件备注',
     body: `<form class="form">
       <p class="muted small" style="margin:0">${esc(f.name)}</p>
       <label class="field"><span>备注（如：说明书 v3 / 老师批注版 / 定稿）</span><input name="note" value="${esc(f.note || '')}" maxlength="120" placeholder="留空则清除备注"></label>
-      <div class="modal-actions"><button type="button" class="btn ghost" data-close>取消</button><button class="btn primary" type="submit">保存</button></div>
+      ${vis ? visField(p, f.visibility) : ''}
+      ${formActions('保存')}
     </form>`,
     onMount(m, close) {
-      m.querySelector('form').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const note = new FormData(e.target).get('note').trim();
-        const btn = e.target.querySelector('[type=submit]');
-        busy(btn, true, '保存中…');
-        const ok = await run(() => api.updateFile(f.id, { note }), '备注已更新', { softDetail: f.patent_id });
-        busy(btn, false);
-        if (ok) close();
+      onSubmit(m, close, '保存中…', (fd) => run(() => api.updateFile(f.id, {
+        note: fd.get('note').trim(), ...(vis ? { visibility: fd.get('visibility') } : {}),
+      }), '已保存', { softDetail: f.patent_id }));
+    },
+  });
+}
+
+// ---- 分配合作机构 ----
+const SHAREABLE = ['submit', 'revise', 'feedback'];
+function assignForm(p) {
+  const files = filesOf(p.id).filter((f) => !f.agency_id);
+  const evs = eventsOf(p.id).filter((e) => !e.agency_id && SHAREABLE.includes(e.kind));
+  const evShared = evs.some((e) => e.visibility === 'shared');
+  const orgs = S.agencies.filter((a) => a.is_active || a.id === p.agency_id);
+  if (!orgs.length) { toast('请先在「管理 → 合作机构」里新建一家', 'error'); return; }
+  openModal({
+    title: '分配合作机构',
+    wide: true,
+    body: `<form class="form">
+      <p class="muted" style="margin:0">《${esc(p.title)}》</p>
+      <div class="form-row">
+        <label class="field"><span>合作机构</span><select name="agency"><option value="">不分配（收回）</option>${orgs.map((a) => `<option value="${a.id}" ${a.id === (p.agency_id || orgs[0].id) ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+        <label class="field"><span>什么时候开放</span><select name="open"><option value="1">现在就开放</option><option value="0" ${p.agency_id && !p.agency_visible ? 'selected' : ''}>先分配，等审完再开放</option></select></label>
+      </div>
+      <div data-share>
+        <p class="share-tip">对方能看到名称、类型、撰写人、进度、阶段、截止日期、申请号，以及下面勾选的内容。「说明」、老师批注、备注和成员名单<b>不会</b>给对方看。<span data-switch hidden><br>换了机构，之前给另一家看的内容已全部取消勾选，请重新选择。</span></p>
+        <div class="pick-list">
+          ${files.map((f) => `<label class="check"><input type="checkbox" name="file" value="${f.id}" data-was="${f.visibility === 'shared' ? 1 : ''}" ${f.visibility === 'shared' ? 'checked' : ''}><span>${esc(f.name)}<em>${esc(authorName(f))} · ${relTime(f.created_at)}${f.note ? ` · ${esc(f.note)}` : ''}</em></span></label>`).join('') || '<p class="muted small" style="margin:0">还没有文件</p>'}
+          ${evs.length ? `<label class="check"><input type="checkbox" name="events" data-was="${evShared ? 1 : ''}" ${evShared ? 'checked' : ''}><span>以往的提交、修改、专利中心意见记录<em>共 ${evs.length} 条</em></span></label>` : ''}
+        </div>
+      </div>
+      <div data-recall hidden class="share-tip">收回后，对方立即看不到这篇；对方之前提的意见会保留在记录里。</div>
+      ${formActions('确定')}
+    </form>`,
+    onMount(m, close) {
+      const f = m.querySelector('form');
+      const sync = () => {
+        const id = f.agency.value;
+        const switching = !!p.agency_id && !!id && id !== p.agency_id;
+        m.querySelector('[data-share]').hidden = !id;
+        m.querySelector('[data-recall]').hidden = !!id || !p.agency_id;
+        m.querySelector('[data-switch]').hidden = !switching;
+        f.open.disabled = !id;
+        return switching;
+      };
+      f.agency.addEventListener('change', () => {
+        const switching = sync();
+        m.querySelectorAll('[data-was]').forEach((c) => { c.checked = !switching && !!c.dataset.was; });
+      });
+      sync();
+      onSubmit(m, close, '保存中…', async (fd) => {
+        const id = fd.get('agency') || null;
+        if (!id && !p.agency_id) return true;
+        const switching = !!p.agency_id && id !== p.agency_id;
+        const box = f.querySelector('[name=events]');
+        const same = !switching && box && box.checked === !!box.dataset.was;
+        return run(() => api.assignAgency([p.id], id, {
+          visible: id ? fd.get('open') === '1' : true, shareFiles: id ? fd.getAll('file') : null, shareEvents: id && box && !same ? box.checked : null,
+        }), id ? `已分配给「${agencyName(id)}」` : '已收回', { softDetail: p.id });
+      });
+    },
+  });
+}
+
+// 批量分配：默认勾上「还没分配、已经交过专利中心」的条目
+function bulkAssignForm(a) {
+  const list = S.patents.filter((p) => !p.agency_id);
+  if (!list.length) { toast('所有条目都已经分配了合作机构', 'ok'); return; }
+  const kinds = [...new Set(list.map((p) => p.kind))];
+  openModal({
+    title: `分配条目给「${a.name}」`,
+    wide: true,
+    body: `<form class="form">
+      <p class="share-tip">下面是还没分配机构的条目，已经替你勾上了交过专利中心的。对方能看到勾选条目的名称、进度、阶段、截止日期，以及标为「共享」的文件和记录；「说明」、老师批注和备注不会给对方看。</p>
+      <div class="pick-tools">${kinds.map((k) => `<label class="check inline"><input type="checkbox" data-kind="${esc(k)}" checked><span>${esc(k)}</span></label>`).join('')}
+        <span class="spacer"></span><button type="button" class="link-btn" data-all="1">全选</button><button type="button" class="link-btn" data-all="">全不选</button></div>
+      <div class="pick-list tall">${list.map((p) => {
+        const nShared = filesOf(p.id).filter((f) => f.visibility === 'shared').length;
+        return `<label class="check" data-row="${esc(p.kind)}"><input type="checkbox" name="pid" value="${p.id}" ${isSubmitted(p) ? 'checked' : ''}>
+          <span>${esc(p.title)}<em>${esc(profile(p.owner_id)?.name || '')} · ${esc(p.kind)} · ${esc(p.stage)} · 文件 ${filesOf(p.id).length} 个，其中 ${nShared} 个会给对方看</em></span></label>`;
+      }).join('')}</div>
+      <label class="field"><span>什么时候开放</span><select name="open"><option value="1">现在就开放</option><option value="0">先分配，之后再逐篇开放</option></select></label>
+      <div class="modal-actions"><span class="muted small" data-n style="margin-right:auto"></span><button type="button" class="btn ghost" data-close>取消</button><button class="btn primary" type="submit">分配</button></div>
+    </form>`,
+    onMount(m, close) {
+      const rows = [...m.querySelectorAll('[data-row]')];
+      const count = () => { m.querySelector('[data-n]').textContent = `已选 ${rows.filter((r) => !r.hidden && r.querySelector('input').checked).length} 篇`; };
+      m.addEventListener('change', (e) => {
+        if (e.target.dataset.kind) rows.filter((r) => r.dataset.row === e.target.dataset.kind).forEach((r) => { r.hidden = !e.target.checked; });
+        count();
+      });
+      m.querySelectorAll('[data-all]').forEach((b) => b.addEventListener('click', () => {
+        rows.filter((r) => !r.hidden).forEach((r) => { r.querySelector('input').checked = !!b.dataset.all; }); count();
+      }));
+      count();
+      onSubmit(m, close, '分配中…', async (fd) => {
+        const ids = rows.filter((r) => !r.hidden && r.querySelector('input').checked).map((r) => r.querySelector('input').value);
+        if (!ids.length) { toast('还没有选条目', 'error'); return false; }
+        return run(() => api.assignAgency(ids, a.id, { visible: fd.get('open') === '1' }), `已把 ${ids.length} 篇分配给「${a.name}」`);
+      });
+    },
+  });
+}
+
+function addAgencyForm() {
+  openModal({
+    title: '新建合作机构',
+    body: `<form class="form">
+      <label class="field"><span>机构名称</span><input name="name" required maxlength="60"></label>
+      <label class="field"><span>联系方式（可选）</span><input name="contact" placeholder="联系人 / 电话 / 邮箱"></label>
+      <label class="field"><span>内部备注（可选，不会给机构看）</span><input name="note"></label>
+      ${formActions('创建')}</form>`,
+    onMount(m, close) {
+      onSubmit(m, close, '创建中…', async (fd) => {
+        const name = fd.get('name').trim();
+        if (!name) return false;
+        return run(() => api.addAgency({ name, contact: fd.get('contact').trim(), note: fd.get('note').trim(), sort_order: S.agencies.length + 1 }),
+          `已创建「${name}」，接着把 TA 们的账号归进来、再分配条目`);
       });
     },
   });
@@ -1280,11 +1686,7 @@ function changePwForm() {
         try {
           await api.changePassword(fd.get('pw'));
           close();
-          await api.signOut('global');
-          clearPreviewCache();
-          S.loaded = false; S.me = null; UI.booted = false;
-          if (location.hash && location.hash !== '#/') location.hash = '#/';
-          UI.loginTab = 'login';
+          await leave('global');
           renderLogin();
           toast('密码已修改，请用新密码重新登录', 'ok');
         } catch (err) { busy(btn, false); handleErr(err); }
@@ -1320,29 +1722,22 @@ function createAccountForm(rosterId) {
     body: `<form class="form" autocomplete="off">
       <div class="form-row">
         <label class="field"><span>姓名</span><input name="name" value="${esc(r?.name || '')}" required ${r ? 'readonly' : ''}></label>
-        <label class="field"><span>角色</span>${roleSelect('role', r?.role || 'student')}</label>
+        <label class="field"><span>身份</span>${identitySelect(r ? identityOf(r) : 'student')}</label>
       </div>
       ${r ? '' : `<label class="field"><span>别名（可选）</span><input name="aliases" placeholder="多个用逗号或空格分隔"></label>`}
       <div class="form-row">
         <label class="field"><span>用户名</span><input name="username" required placeholder="如 zhangsan" autocomplete="off"></label>
         <label class="field"><span>初始密码</span><input name="password" required minlength="6" autocomplete="new-password"></label>
       </div>
-      <p class="muted small" style="margin:0">${r ? '' : '姓名不在名单中会自动加入名单。'}把用户名和初始密码告诉对方，登录后可自行修改密码。</p>
-      <div class="modal-actions"><button type="button" class="btn ghost" data-close>取消</button><button class="btn primary" type="submit">创建</button></div>
+      <p class="muted small" style="margin:0">${r ? (r.locked ? '这条名单记录会同时解除锁定。' : '') : '姓名不在名单中会自动加入名单；已在名单里的，新填的别名会并进去。'}把用户名和初始密码告诉对方，登录后可自行修改密码。</p>
+      ${formActions('创建')}
     </form>`,
     onMount(m, close) {
-      m.querySelector('form').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const fd = new FormData(e.target);
-        const btn = e.target.querySelector('[type=submit]');
-        busy(btn, true, '创建中…');
-        const ok = await run(() => api.adminCreateAccount({
-          name: fd.get('name').trim(), aliases: parseAliases(fd.get('aliases')), role: fd.get('role'),
-          username: fd.get('username').trim().toLowerCase(), password: fd.get('password'),
-        }), `已创建账号 ${fd.get('username').trim().toLowerCase()}`);
-        busy(btn, false);
-        if (ok) close();
-      });
+      onSubmit(m, close, '创建中…', (fd) => run(() => api.adminCreateAccount({
+        ...parseIdentity(fd.get('identity')), roster_id: r?.id,
+        name: fd.get('name').trim(), aliases: parseAliases(fd.get('aliases')),
+        username: fd.get('username').trim().toLowerCase(), password: fd.get('password'),
+      }), `已创建账号 ${fd.get('username').trim().toLowerCase()}`));
     },
   });
 }
@@ -1375,26 +1770,24 @@ function rosterImportForm() {
     body: `<form class="form">
       <label class="field"><span>每行一个人：姓名，别名1，别名2 …（别名可省略）</span>
         <textarea name="lines" rows="8" placeholder="张三，三哥，zhangsan&#10;李四&#10;陈老师，陈明"></textarea></label>
-      <label class="field"><span>初始角色</span>${roleSelect('role', 'student')}</label>
-      <div class="modal-actions"><button type="button" class="btn ghost" data-close>取消</button><button class="btn primary" type="submit">导入</button></div></form>`,
+      <label class="field"><span>身份</span>${identitySelect('student')}</label>
+      ${formActions('导入')}</form>`,
     onMount(m, close) {
-      m.querySelector('form').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const fd = new FormData(e.target);
+      onSubmit(m, close, '导入中…', async (fd) => {
         const rows = String(fd.get('lines')).split('\n').map(parseAliases).filter((x) => x.length);
         const existing = new Set(S.roster.map((r) => r.name.toLowerCase()));
-        let added = 0, skipped = 0;
-        const btn = e.target.querySelector('[type=submit]');
-        busy(btn, true, '导入中…');
-        const ok = await run(async () => {
-          for (const [name, ...aliases] of rows) {
-            if (existing.has(name.toLowerCase())) { skipped++; continue; }
-            await api.addRoster({ name, aliases, role: fd.get('role') });
-            existing.add(name.toLowerCase()); added++;
-          }
-        });
-        busy(btn, false);
-        if (ok) { toast(`已导入 ${added} 人${skipped ? `，跳过重名 ${skipped} 人` : ''}`, 'ok'); close(); }
+        const bad = [];
+        let added = 0;
+        let skipped = 0;
+        for (const [name, ...aliases] of rows) {
+          if (existing.has(name.toLowerCase())) { skipped++; continue; }
+          try { await api.addRoster({ name, aliases, ...parseIdentity(fd.get('identity')) }); existing.add(name.toLowerCase()); added++; }
+          catch (e) { if (e.code) throw e; bad.push(`${name}：${e.message}`); }
+        }
+        await run(async () => {});
+        toast(`已导入 ${added} 人${skipped ? `，跳过已有的 ${skipped} 人` : ''}`, 'ok');
+        bad.forEach((t) => toast(t, 'error'));
+        return !bad.length;
       });
     },
   });
@@ -1427,73 +1820,76 @@ function addRoleForm() {
   });
 }
 
-function deleteMemberForm(m) {
+// 本人只能注销（停用）自己；管理员可以停用，或删除登录账号并把条目转交出去。两种都不会删掉条目和记录
+function memberForm(m) {
   const self = m.id === S.me.id;
-  const list = patentsOf(m.id);
-  const nFiles = list.reduce((n, p) => n + filesOf(p.id).length, 0);
-  const others = S.profiles.filter((x) => x.id !== m.id && (roleOf(x).can_own || roleOf(x).can_edit_all));
-  if (roleOf(m).can_manage && !S.profiles.some((x) => x.id !== m.id && roleOf(x).can_manage)) {
+  if (roleOf(m).can_manage && m.is_active && !activeManagers(m.id).length) {
     toast('这是唯一的管理员，请先把其他人设为管理员', 'error');
     return;
   }
-  const patentPart = list.length ? `
-      <p class="muted">${esc(m.name)} 名下有 <b>${list.length}</b> 篇条目（${nFiles} 个文件），请选择如何处理：</p>
-      <label class="radio"><input type="radio" name="mode" value="transfer" ${others.length ? 'checked' : 'disabled'}>
-        转交给 <select name="to" ${others.length ? '' : 'disabled'}>${others.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></label>
-      <label class="radio"><input type="radio" name="mode" value="delete" ${others.length ? '' : 'checked'}>
-        <span>连同条目、进展记录和文件一起删除（无法恢复）</span></label>` : '';
+  const list = [...patentsOf(m.id), ...S.trash.filter((p) => p.owner_id === m.id)];
+  const heirs = S.profiles.filter((x) => x.id !== m.id && canBeOwner(x));
+  const left = patentsOf(m.id).length;
+  const body = self ? `
+      <p class="confirm-text">注销后会立即退出，这个账号不能再登录。你的条目、记录和文件都会保留${left ? `（名下还有 <b>${left}</b> 篇，建议先告诉管理员由谁接手）` : ''}；以后想恢复，请管理员重新启用。</p>` : `
+      ${m.is_active ? `<label class="check"><input type="radio" name="mode" value="off" checked><span><b>停用账号（推荐）</b><em>立即退出并且不能再登录；条目、记录、姓名全部保留，随时可以恢复${left ? `。TA 名下的 ${left} 篇可以在编辑里更换撰写人` : ''}</em></span></label>` : ''}
+      <label class="check"><input type="radio" name="mode" value="remove" ${m.is_active ? '' : 'checked'}><span><b>删除登录账号</b><em>TA 写过的记录和文件保留并继续显示姓名；名单记录会锁定，不能自己重新注册</em></span></label>
+      ${list.length ? `<label class="field" data-heir><span>TA 名下的 ${list.length} 篇条目转交给</span><select name="to">${heirs.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('') || '<option value="">没有可以接手的成员</option>'}</select></label>` : ''}`;
   openModal({
-    title: self ? '注销我的账号' : `删除成员：${m.name}`,
-    body: `<form class="form">
-      <p class="confirm-text">${self ? '注销后你的登录账号会被删除，无法再登录本站。' : `将删除 ${esc(m.name)} 的登录账号，TA 将无法再登录。`}
-        TA 在别人条目里留下的记录和文件会保留；名单中的记录会恢复为「未注册」。</p>
-      ${patentPart}
+    title: self ? '注销我的账号' : `停用 / 删除账号：${m.name}`,
+    body: `<form class="form">${body}
       <label class="field"><span>请输入「${esc(m.name)}」确认</span><input name="confirm" autocomplete="off"></label>
-      <div class="modal-actions"><button type="button" class="btn ghost" data-close>取消</button>
-        <button class="btn danger" type="submit">${self ? '注销' : '删除'}</button></div></form>`,
+      ${formActions(self ? '注销' : '确定', 'danger')}</form>`,
     onMount(md, close) {
-      md.querySelector('form').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const fd = new FormData(e.target);
-        if (fd.get('confirm').trim() !== m.name) return toast('输入的名字不一致', 'error');
-        const mode = list.length ? fd.get('mode') : 'none';
-        const to = mode === 'transfer' ? fd.get('to') : null;
-        const btn = e.target.querySelector('[type=submit]');
-        busy(btn, true, '处理中…');
-        try {
-          if (mode === 'delete') for (const p of list) await api.deletePatent(p.id, filesOf(p.id));
-          await api.deleteMember(m.id, to);
+      const heir = md.querySelector('[data-heir]');
+      const sync = () => { if (heir) heir.hidden = md.querySelector('[name=mode]:checked')?.value !== 'remove'; };
+      md.addEventListener('change', sync);
+      sync();
+      onSubmit(md, close, '处理中…', async (fd) => {
+        if (fd.get('confirm').trim() !== m.name) { toast('输入的名字不一致', 'error'); return false; }
+        if (self) {
+          await api.setAccountActive(m.id, false);
           close();
-          if (self) {
-            await api.signOut();
-            clearPreviewCache();
-            S.loaded = false; S.me = null; UI.booted = false; location.hash = '#/';
-            renderLogin(); toast('账号已注销', 'ok');
-            return;
-          }
-          if (location.hash.includes(m.id)) location.hash = '#/';
-          await reload(); render();
-          toast(`已删除成员 ${m.name}`, 'ok');
-        } catch (err) {
-          busy(btn, false); handleErr(err);
-          try { await reload(); render(); } catch { /* ignore */ }
+          await leave();
+          UI.loginMsg = '账号已注销。如需恢复，请联系管理员';
+          renderLogin();
+          return true;
         }
+        const ok = await run(() => (fd.get('mode') === 'remove' ? api.removeAccount(m.id, list.length ? fd.get('to') || null : null) : api.setAccountActive(m.id, false)),
+          fd.get('mode') === 'remove' ? `已删除账号 ${m.name}` : `已停用 ${m.name}`);
+        if (ok && location.hash.includes(m.id)) location.hash = '#/';
+        return ok;
       });
     },
   });
 }
 
+// 退出登录并清掉内存里的数据
+async function leave(scope = 'local') {
+  await api.signOut(scope);
+  clearPreviewCache();
+  Object.assign(S, { loaded: false, me: null, who: null, roles: [], profiles: [], agencies: [], roster: [], settings: [], patents: [], trash: [], events: [], files: [], marks: [] });
+  rebuildIndex();
+  Object.assign(UI, { booted: false, loginTab: 'login', loginMsg: '', reply: {}, homeTab: null, wsTab: null, sysSeen: new Set() });
+  if (location.hash && location.hash !== '#/') location.hash = '#/';
+}
+
 // ======================= 文件上传（带实时进度 + 异常恢复） =======================
+function tooBig(files) {
+  const big = files.filter((f) => f.size > cfg.MAX_FILE_MB * 1024 * 1024);
+  if (big.length) toast(`${big.map((f) => f.name).join('、')} 超过 ${cfg.MAX_FILE_MB} MB`, 'error');
+  return big;
+}
 async function uploadFiles(pid, fileList) {
   const files = [...fileList];
-  if (!files.length) return;
-  const max = cfg.MAX_FILE_MB * 1024 * 1024;
-  const big = files.filter((f) => f.size > max);
-  if (big.length) toast(`${big.map((f) => f.name).join('、')} 超过 ${cfg.MAX_FILE_MB} MB，已跳过`, 'error');
-  const ok = files.filter((f) => f.size <= max);
+  const big = tooBig(files);
+  const ok = files.filter((f) => !big.includes(f));
   if (!ok.length) return;
+  const p = patent(pid);
   const noteInput = root.querySelector('[data-file-note]');
-  const note = noteInput?.value.trim() || '';
+  const visInput = root.querySelector('[name=file_visibility]');
+  const pendingLanes = p.owner_id === S.me.id ? logic.pendingLanes(p).length : 0;
+  const meta = { note: noteInput?.value.trim() || '', reply_to: replyIds(p), ...(visInput ? { visibility: visInput.value } : {}) };
   const zone = root.querySelector('.dropzone');
   const label = zone?.querySelector('[data-drop-label]');
   const progBox = zone?.querySelector('.upload-prog');
@@ -1504,34 +1900,30 @@ async function uploadFiles(pid, fileList) {
 
   let uploaded = 0;
   let freshPreviewId = null;
+  const show = async () => {
+    if (freshPreviewId) UI.preview[pid] = freshPreviewId;
+    delete UI.reply[pid];
+    await reload();
+    if (!refreshDetailSoft(pid)) await render();
+    else updateTopbarNotices();
+  };
   try {
     for (const f of ok) {
-      const idx = uploaded + 1;
-      if (label) label.textContent = `上传中 ${idx}/${ok.length}：${f.name} (0%)`;
-      if (progBar) progBar.style.width = '0%';
-      const saved = await api.uploadFile(pid, f, note, (pct) => {
-        if (label) label.textContent = `上传中 ${idx}/${ok.length}：${f.name} (${pct}%)`;
+      const at = (pct) => {
+        if (label) label.textContent = `上传中 ${uploaded + 1}/${ok.length}：${f.name} (${pct}%)`;
         if (progBar) progBar.style.width = `${pct}%`;
-      });
+      };
+      at(0);
+      const saved = await api.uploadFile(pid, f, meta, at);
       uploaded++;
       if (!freshPreviewId && saved?.id && previewKind(f.name)) freshPreviewId = saved.id;
     }
-    if (freshPreviewId) UI.preview[pid] = freshPreviewId;
     if (noteInput) noteInput.value = '';
-    await reload();
-    if (!refreshDetailSoft(pid)) render();
-    else updateTopbarNotices();
-    toast(`已上传 ${uploaded} 个文件`, 'ok');
+    await show();
+    toast(`已上传 ${uploaded} 个文件${pendingLanes > 1 && !meta.reply_to.length ? '。还有意见没处理：在记录框上方选这次在回复谁，或点「知道了」' : ''}`, 'ok');
   } catch (e) {
     handleErr(e);
-    if (uploaded > 0) {
-      if (freshPreviewId) UI.preview[pid] = freshPreviewId;
-      try {
-        await reload();
-        if (!refreshDetailSoft(pid)) render();
-        else updateTopbarNotices();
-      } catch { /* ignore */ }
-    }
+    if (uploaded > 0) try { await show(); } catch { /* ignore */ }
   } finally {
     if (zone?.isConnected) {
       zone.classList.remove('uploading');
@@ -1546,26 +1938,38 @@ async function uploadFiles(pid, fileList) {
 async function saveProfileField(t) {
   const id = t.closest('tr[data-profile]').dataset.profile;
   const old = profile(id);
+  if (t.name === 'identity') return saveIdentity(t, old);
   let patch;
   if (t.name === 'name') {
     const name = t.value.trim();
     if (!name) { t.value = old.name; return toast('显示名不能为空', 'error'); }
     if (name === old.name) return;
     patch = { name };
-  } else if (t.name === 'role') {
-    const next = IDX.roles.get(t.value);
-    if (roleOf(old).can_manage && !next?.can_manage && !S.profiles.some((x) => x.id !== id && roleOf(x).can_manage)) {
-      t.value = old.role; return toast('这是最后一位管理员，不能取消管理权限', 'error');
-    }
-    if (id === S.me.id && roleOf(old).can_manage && !next?.can_manage
-      && !await confirmDialog('确定取消自己的管理权限？取消后将无法再进入管理页面。', '确定')) {
-      t.value = old.role; return;
-    }
-    patch = { role: t.value };
   } else if (t.name === 'show_on_board') patch = { show_on_board: t.checked };
   else if (t.name === 'sort_order') patch = { sort_order: parseInt(t.value, 10) || 0 };
   else return;
   await run(() => api.updateProfile(id, patch), `已保存：${patch.name || old.name}`, true);
+}
+
+async function saveIdentity(t, old) {
+  const next = parseIdentity(t.value);
+  const back = () => { t.value = identityOf(old); };
+  const next_ = IDX.roles.get(next.role);
+  if (t.value === identityOf(old)) return;
+  if (roleOf(old).can_manage && old.is_active && !next_?.can_manage) {
+    if (!activeManagers(old.id).length) { back(); return toast('这是最后一位管理员，不能取消管理权限', 'error'); }
+    if (old.id === S.me.id && !await confirmDialog('确定取消自己的管理权限？取消后将无法再进入管理页面。', '确定')) return back();
+  }
+  if (next.agency_id || old.agency_id) {
+    const n = S.events.filter((e) => e.author_id === old.id && !SYSTEM_KINDS[e.kind] && (next.agency_id ? !e.agency_id : e.agency_id === old.agency_id)).length;
+    const text = next.agency_id
+      ? `把「${old.name}」归到「${agencyName(next.agency_id)}」？TA 将只能看到交给这家机构的条目。${n ? `TA 以前以课题组身份留下的 ${n} 条意见会改记到机构名下，并对这家机构可见。` : ''}`
+      : `把「${old.name}」从「${agencyName(old.agency_id)}」转为课题组的「${roleOf({ role: next.role }).label}」？TA 将能看到全部条目${n ? `；TA 以前的 ${n} 条意见会变成仅内部可见` : ''}。`;
+    if (!await confirmDialog(text, '确定')) return back();
+    await run(() => api.setAccountAgency(old.id, next.agency_id, next.agency_id ? null : next.role), `已保存：${old.name}`, true);
+    return;
+  }
+  await run(() => api.updateProfile(old.id, { role: next.role }), `已保存：${old.name}`, true);
 }
 
 async function saveRosterField(t) {
@@ -1578,9 +1982,22 @@ async function saveRosterField(t) {
     if (name === old.name) return;
     patch = { name };
   } else if (t.name === 'aliases') patch = { aliases: parseAliases(t.value) };
-  else if (t.name === 'role') patch = { role: t.value };
+  else if (t.name === 'identity') patch = parseIdentity(t.value);
   else return;
-  await run(() => api.updateRoster(id, patch), `名单已保存：${patch.name || old.name}`, true);
+  await run(async () => {
+    await api.updateRoster(id, patch);
+    // 显示名原本和名单一致的，跟着改；自己另外起过显示名的不动
+    const acc = profile(old.user_id);
+    if (patch.name && acc && acc.name === old.name) await api.updateProfile(acc.id, { name: patch.name });
+  }, `名单已保存：${patch.name || old.name}`, true);
+}
+
+async function saveAgencyField(t) {
+  const old = IDX.agencies.get(t.closest('tr[data-agency]').dataset.agency);
+  const v = t.value.trim();
+  if (v === (old[t.name] || '')) return;
+  if (t.name === 'name' && !v) { t.value = old.name; return toast('机构名称不能为空', 'error'); }
+  await run(() => api.updateAgency(old.id, { [t.name]: v }), `已保存：${t.name === 'name' ? v : old.name}`, true);
 }
 
 async function saveRoleField(t) {
@@ -1594,7 +2011,7 @@ async function saveRoleField(t) {
   } else if (t.name === 'description') patch = { description: t.value.trim() };
   else if (t.type === 'checkbox') {
     if (t.name === 'can_manage' && !t.checked
-      && !S.profiles.some((p) => p.role !== key && roleOf(p).can_manage)) {
+      && !S.profiles.some((p) => p.is_active && p.role !== key && roleOf(p).can_manage)) {
       t.checked = true; return toast('至少需要保留一位拥有「管理」权限的成员', 'error');
     }
     patch = { [t.name]: t.checked };
@@ -1603,6 +2020,11 @@ async function saveRoleField(t) {
 }
 
 // ======================= 事件绑定 =======================
+const softRender = () => {
+  const r = parseRoute();
+  if (r.name === 'patent' && patent(r.id) && refreshDetailSoft(r.id)) updateTopbarNotices();
+  else render();
+};
 const actions = {
   menu(el) { const m = el.nextElementSibling; m.hidden = !m.hidden; },
   bell(el) { const m = el.nextElementSibling; m.hidden = !m.hidden; },
@@ -1610,36 +2032,63 @@ const actions = {
     el.classList.add('spin');
     try {
       await reload();
-      const r = parseRoute();
-      if (r.name === 'patent' && patent(r.id) && refreshDetailSoft(r.id)) updateTopbarNotices();
-      else render();
+      softRender();
       toast('已同步最新数据', 'ok');
     } catch (e) { handleErr(e); }
     finally { el.classList.remove('spin'); }
   },
+  retry() { S.loaded = false; render(); },
   async dismiss(el) {
     const pid = el.dataset.id;
     await run(() => api.markSeen([pid]), '已忽略', { softDetail: parseRoute().name === 'patent' ? pid : null });
   },
+  // 只确认某一方的意见，其他人的未读意见不受影响
   async ack(el) {
     const pid = el.dataset.id;
-    await run(() => api.markSeen([pid]), '已标为已读', { softDetail: pid });
+    await run(() => api.markSeen([pid], el.dataset.lane), '已标为已读', { softDetail: pid });
+  },
+  'reply-lane'(el) {
+    const p = patent(el.dataset.id);
+    UI.reply[p.id] = new Set([el.dataset.lane]);
+    refreshReply(p);
+    const form = root.querySelector('[data-form=add-event]');
+    form?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    form?.content.focus({ preventScroll: true });
+  },
+  'toggle-reply'(el) {
+    const p = patent(el.dataset.id);
+    const on = new Set(replyLanes(p));
+    if (!on.delete(el.dataset.lane)) on.add(el.dataset.lane);
+    UI.reply[p.id] = on;
+    refreshReply(p);
+  },
+  async adopt(el) {
+    const e = S.events.find((x) => x.id === el.dataset.id);
+    const p = patent(e?.patent_id);
+    if (!p) return;
+    const patch = suggestDiff(p, e.suggest);
+    if (patch.stage && !STAGES.some((s) => s.name === patch.stage)) delete patch.stage;
+    if (!Object.keys(patch).length) return toast('建议的阶段已经不在阶段列表里，请手动修改', 'error');
+    await run(async () => {
+      await api.updatePatent(p.id, patch);
+      if (p.owner_id === S.me.id && e.agency_id) await api.markSeen([p.id], `a:${e.agency_id}`);
+      else if (p.owner_id === S.me.id && e.author_id) await api.markSeen([p.id], `u:${e.author_id}`);
+    }, '已采纳建议', { softDetail: p.id });
   },
   'home-tab'(el) { UI.homeTab = el.dataset.tab; render(); },
+  'ws-tab'(el) { UI.wsTab = el.dataset.tab; render(); },
   'cm-filter'(el) { UI.cmPendingOnly = el.dataset.v === 'pending'; UI.moreComments = UI.cmPendingOnly; render(); },
   async 'dismiss-all'() {
     const ids = myNotices().map((n) => n.p.id);
     if (ids.length) await run(() => api.markSeen(ids), `已忽略 ${ids.length} 篇的新动态`);
   },
   async logout() {
-    await api.signOut();
-    clearPreviewCache();
-    S.loaded = false; S.me = null; UI.booted = false;
-    location.hash = '#/';
+    await leave();
     renderLogin();
   },
   'login-tab'(el) {
     UI.loginTab = el.dataset.tab;
+    UI.loginMsg = '';
     renderLogin();
     if (UI.loginTab === 'register') loadRegInfo();
   },
@@ -1663,14 +2112,31 @@ const actions = {
   'edit-patent'(el) { patentForm(patent(el.dataset.id)); },
   async 'del-patent'(el) {
     const p = patent(el.dataset.id);
-    const fs = filesOf(p.id);
-    if (!await confirmDialog(`删除「${p.title}」？其进展记录和 ${fs.length} 个文件也会一并删除，无法恢复。`)) return;
+    if (!await confirmDialog(`删除「${p.title}」？会先移到回收站，记录和文件都保留，管理员可以恢复${p.agency_id && p.agency_visible ? `；「${agencyName(p.agency_id)}」会立即看不到这篇` : ''}。`, '删除')) return;
     const ownerId = p.owner_id;
-    const ok = await run(async () => {
-      await api.deletePatent(p.id, fs);
-      fs.forEach((f) => invalidatePreview(f.id));
-    }, '已删除');
-    if (ok) location.hash = `#/member/${ownerId}`;
+    if (await run(() => api.trashPatent(p.id), '已移到回收站')) location.hash = `#/member/${ownerId}`;
+  },
+  async restore(el) {
+    const p = S.trash.find((x) => x.id === el.dataset.id);
+    if (p) await run(() => api.restorePatent(p.id), `已恢复「${p.title}」`);
+  },
+  async purge(el) {
+    const p = S.trash.find((x) => x.id === el.dataset.id);
+    const fs = p ? filesOf(p.id) : [];
+    if (!p || !await confirmDialog(`彻底删除「${p.title}」？全部进展记录和 ${fs.length} 个文件会一起清除，无法恢复。`, '彻底删除')) return;
+    await run(async () => { await api.purgePatent(p.id); fs.forEach((f) => invalidatePreview(f.id)); }, '已彻底删除', true);
+  },
+  assign(el) { assignForm(patent(el.dataset.id)); },
+  async 'toggle-open'(el) {
+    const p = patent(el.dataset.id);
+    const org = agencyName(p.agency_id);
+    const nf = filesOf(p.id).filter((f) => f.visibility === 'shared').length;
+    const ne = eventsOf(p.id).filter((e) => e.visibility === 'shared' && !SYSTEM_KINDS[e.kind]).length;
+    const text = p.agency_visible ? `暂停开放后，「${org}」会立即看不到这篇，随时可以再开放。`
+      : `开放后，「${org}」能看到这篇的名称、进度、阶段、截止日期，以及标为「共享」的 ${nf} 个文件和 ${ne} 条记录。${nf ? '' : '目前没有共享的文件，可以在文件列表里点编辑改成共享。'}`;
+    if (await confirmDialog(text, p.agency_visible ? '暂停开放' : '开放')) {
+      await run(() => api.updatePatent(p.id, { agency_visible: !p.agency_visible }), p.agency_visible ? '已暂停开放' : `已开放给「${org}」`, { softDetail: p.id });
+    }
   },
   'edit-event'(el) {
     const ev = S.events.find((x) => x.id === el.dataset.id);
@@ -1678,21 +2144,20 @@ const actions = {
   },
   async 'del-event'(el) {
     const ev = S.events.find((x) => x.id === el.dataset.id);
-    if (ev && await confirmDialog('删除这条记录？')) {
+    const n = filesOf(ev?.patent_id).filter((f) => f.event_id === ev.id).length;
+    if (ev && await confirmDialog(`删除这条记录？${n ? `随它提交的 ${n} 个文件会保留在文件列表里。` : ''}`)) {
       await run(() => api.deleteEvent(ev.id), '已删除', { softDetail: ev.patent_id });
     }
   },
   'clear-attach'(el) {
     const form = el.closest('form');
-    const inp = form?.querySelector('[name=attach]');
-    const nameEl = form?.querySelector('[data-attach-name]');
-    if (inp) inp.value = '';
-    if (nameEl) nameEl.textContent = '';
+    form.attach.value = '';
+    form.querySelector('[data-attach-name]').textContent = '';
     el.hidden = true;
   },
-  'edit-file-note'(el) {
+  'edit-file'(el) {
     const f = S.files.find((x) => x.id === el.dataset.id);
-    if (f) editFileNoteForm(f);
+    if (f) editFileForm(f);
   },
   async 'del-file'(el) {
     const f = S.files.find((x) => x.id === el.dataset.id);
@@ -1715,12 +2180,11 @@ const actions = {
   },
   async 'pv-open'(el) {
     const f = S.files.find((x) => x.id === el.dataset.id);
-    if (!f) return;
+    if (!f || !opensInTab(f.name)) return;
     try {
       let url = await api.fileUrl(f, false);
       if (url.startsWith('data:')) {
-        const blob = await api.fileBlob(f);
-        url = URL.createObjectURL(blob);
+        url = URL.createObjectURL(safeBlob(f.name, await api.fileBlob(f)));
         setTimeout(() => URL.revokeObjectURL(url), 60_000);
       }
       window.open(url, '_blank', 'noopener');
@@ -1786,17 +2250,37 @@ const actions = {
     render();
   },
   'clear-filters'() {
-    Object.assign(F, { q: '', owner: '', stage: '', kind: '', flag: '' });
+    Object.assign(F, NO_FILTER);
     render();
   },
   'export-csv': exportCsv,
-  'del-member'(el) { deleteMemberForm(profile(el.dataset.id)); },
+  // ---- 管理 ----
+  'del-member'(el) { memberForm(profile(el.dataset.id)); },
+  async 'enable-account'(el) {
+    const p = profile(el.dataset.id);
+    if (await confirmDialog(`重新启用「${p.name}」？TA 可以用原来的用户名和密码登录，身份仍是「${identityLabel(p)}」。`, '启用')) await run(() => api.setAccountActive(p.id, true), `已启用 ${p.name}`);
+  },
   'create-account'(el) { createAccountForm(el.dataset.roster); },
   'reset-pw'(el) { resetPwForm(profile(el.dataset.id)); },
   'roster-import': rosterImportForm,
+  async 'unlock-roster'(el) {
+    const r = S.roster.find((x) => x.id === el.dataset.id);
+    if (await confirmDialog(`解除「${r.name}」的锁定？${r.agency_id ? '之后可以重新开通账号。' : 'TA 将可以自己重新注册。'}`, '解除锁定')) await run(() => api.updateRoster(r.id, { locked: false }), '已解除锁定');
+  },
   async 'del-roster'(el) {
     const r = S.roster.find((x) => x.id === el.dataset.id);
     if (await confirmDialog(`把「${r.name}」移出名单？TA 将不能再自助注册。`, '移出')) await run(() => api.deleteRoster(r.id), '已移出名单');
+  },
+  'add-agency': addAgencyForm,
+  'bulk-assign'(el) { bulkAssignForm(IDX.agencies.get(el.dataset.id)); },
+  async 'toggle-agency'(el) {
+    const a = IDX.agencies.get(el.dataset.id);
+    if (a.is_active && !await confirmDialog(`停用「${a.name}」？这家机构的所有账号会立即失去访问权限，条目和往来记录保留。`, '停用')) return;
+    await run(() => api.updateAgency(a.id, { is_active: !a.is_active }), a.is_active ? `已停用「${a.name}」` : `已启用「${a.name}」`);
+  },
+  async 'del-agency'(el) {
+    const a = IDX.agencies.get(el.dataset.id);
+    if (await confirmDialog(`删除合作机构「${a.name}」？`)) await run(() => api.deleteAgency(a.id), '已删除');
   },
   'add-role': addRoleForm,
   async 'del-role'(el) {
@@ -1807,9 +2291,30 @@ const actions = {
     busy(el, true, '检测中…');
     try {
       const d = await api.registrationInfo();
-      toast(`账号服务正常${d.code_required ? '（已启用注册码）' : ''}`, 'ok');
+      if (!(d.version >= 3)) toast('账号服务还是旧版，请在 Supabase → Edge Functions → account 里替换为最新代码并重新部署', 'error');
+      else toast(`账号服务正常${d.code_required ? '（已启用注册码）' : ''}`, 'ok');
     } catch (e) { handleErr(e); }
     busy(el, false);
+  },
+  async 'check-storage'(el) {
+    busy(el, true, '查询中…');
+    try {
+      const u = await api.storageUsage();
+      const size = u.orphans.reduce((n, o) => n + o.size, 0);
+      UI.orphans = u.orphans.map((o) => o.name);
+      root.querySelector('[data-usage]').innerHTML = `共 ${u.files} 个文件，占用 ${fmtSize(u.bytes)}。${u.orphans.length
+        ? `其中 ${u.orphans.length} 个（${fmtSize(size)}）是没有登记的残留文件，网页里看不到。<button class="link-btn" data-action="clean-orphans">清理</button>` : '没有残留文件。'}`;
+    } catch (e) { handleErr(e); }
+    busy(el, false);
+  },
+  async 'clean-orphans'() {
+    const names = UI.orphans || [];
+    if (!names.length || !await confirmDialog(`清理 ${names.length} 个残留文件？它们没有对应任何条目，清理后无法恢复。`, '清理')) return;
+    try {
+      await api.removeOrphans(names);
+      toast(`已清理 ${names.length} 个残留文件`, 'ok');
+      root.querySelector('[data-action=check-storage]')?.click();
+    } catch (e) { handleErr(e); }
   },
 };
 
@@ -1857,33 +2362,34 @@ root.addEventListener('change', async (e) => {
   if (t.closest('tr[data-profile]')) return saveProfileField(t);
   if (t.closest('tr[data-roster]')) return saveRosterField(t);
   if (t.closest('tr[data-role]')) return saveRoleField(t);
+  if (t.closest('tr[data-agency]')) return saveAgencyField(t);
+  if ('vis' in t.dataset) t.dataset.touched = '1';
   const c = t.dataset.change;
   if (c === 'progress') await run(() => api.updatePatent(t.dataset.id, { progress: +t.value }), '进度已更新', { refreshOnError: true, softDetail: t.dataset.id });
   else if (c === 'stage') await run(() => api.updatePatent(t.dataset.id, { stage: t.value }), '阶段已更新', { refreshOnError: true, softDetail: t.dataset.id });
   else if (c === 'upload') { await uploadFiles(t.dataset.id, t.files); t.value = ''; }
   else if (c === 'ev-attach') {
-    const form = t.closest('form');
-    const nameEl = form?.querySelector('[data-attach-name]');
-    const clr = form?.querySelector('[data-action=clear-attach]');
-    const f = t.files?.[0];
-    if (nameEl) nameEl.textContent = f ? `${f.name} (${fmtSize(f.size)})` : '';
-    if (clr) clr.hidden = !f;
+    const fs = [...t.files];
+    t.form.querySelector('[data-attach-name]').textContent = !fs.length ? '' : fs.length === 1 ? `${fs[0].name} (${fmtSize(fs[0].size)})` : `${fs.length} 个文件 (${fmtSize(fs.reduce((n, f) => n + f.size, 0))})`;
+    t.form.querySelector('[data-action=clear-attach]').hidden = !fs.length;
   } else if (c === 'event-kind') {
-    const s = t.form.querySelector('[name=stage_sync]');
-    if (s) s.value = EVENT_KINDS[t.value]?.stage || '';
+    if (t.form.stage_sync) t.form.stage_sync.value = stageByFlag(EVENT_KINDS[t.value]?.flag);
+    refreshReply(patent(t.form.dataset.id));
   }
 });
 
-// 注册时实时校验姓名
+// 注册时实时校验姓名（设了注册码的，先填对注册码才会回答）
 root.addEventListener('focusout', async (e) => {
-  const t = e.target;
-  if (!t.matches('[data-check-name]') || !t.value.trim()) return;
-  const hint = root.querySelector('[data-name-hint]');
+  if (!e.target.matches('[data-check-name], [data-check-code]')) return;
+  const form = e.target.form;
+  const name = form.elements.name.value.trim();
+  if (!name) return;
+  const hint = form.querySelector('[data-name-hint]');
   try {
-    const d = await api.checkName(t.value.trim());
-    const text = { ok: `✓ 名单匹配：${d.name}`, taken: `「${d.name}」已经注册过账号，忘记密码请联系管理员`,
-      not_found: '名单中没有这个姓名，请联系管理员添加', ambiguous: '匹配到多条名单记录，请联系管理员' }[d.status];
-    hint.textContent = text;
+    const d = await api.checkName(name, form.elements.code?.value || '');
+    hint.textContent = { ok: `✓ 名单匹配：${d.name}`, taken: `「${d.name}」已经注册过账号，忘记密码请联系管理员`,
+      not_found: '名单中没有这个姓名，请联系管理员添加', ambiguous: '匹配到多条名单记录，请联系管理员',
+      admin_only: '这个姓名不能自助注册，请联系管理员开通账号', need_code: '请先填写正确的注册码，再核对姓名' }[d.status];
     hint.className = 'hint ' + (d.status === 'ok' ? 'good' : 'bad');
   } catch (err) {
     hint.textContent = err.message; hint.className = 'hint bad';
@@ -1891,8 +2397,19 @@ root.addEventListener('focusout', async (e) => {
 });
 
 root.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && e.target.matches('tr[data-profile] input, tr[data-roster] input, tr[data-role] input')) e.target.blur();
+  if (e.key === 'Enter' && e.target.matches('.admin-table tr input')) e.target.blur();
 });
+
+async function enter(login) {
+  await login();
+  UI.loginMsg = '';
+  UI.loginTab = 'login';
+  S.loaded = false;
+  await reload();
+  UI.booted = true;
+  location.hash = isWriterOnly() ? `#/member/${S.me.id}` : '#/';
+  await render();
+}
 
 root.addEventListener('submit', async (e) => {
   const f = e.target;
@@ -1901,77 +2418,30 @@ root.addEventListener('submit', async (e) => {
   e.preventDefault();
   const fd = new FormData(f);
   const btn = f.querySelector('[type=submit]');
+  if (btn.disabled) return;
 
   if (kind === 'login') {
     busy(btn, true, '登录中…');
-    try {
-      await api.signIn(fd.get('login'), fd.get('password'));
-      S.loaded = false;
-      await reload();
-      location.hash = isWriterOnly() ? `#/member/${S.me.id}` : '#/';
-      UI.booted = true;
-      await render();
-    } catch (err) { handleErr(err); busy(btn, false); }
+    try { await enter(() => api.signIn(fd.get('login'), fd.get('password'))); } catch (err) { handleErr(err); busy(btn, false); }
   }
 
   if (kind === 'register') {
     if (fd.get('password') !== fd.get('password2')) return toast('两次输入的密码不一致', 'error');
     busy(btn, true, '注册中…');
     try {
-      await api.register({ name: fd.get('name').trim(), username: fd.get('username').trim().toLowerCase(),
-        password: fd.get('password'), code: fd.get('code') || '' });
-      UI.loginTab = 'login';
-      S.loaded = false;
-      await reload();
-      location.hash = isWriterOnly() ? `#/member/${S.me.id}` : '#/';
-      UI.booted = true;
-      await render();
+      await enter(() => api.register({ name: fd.get('name').trim(), username: fd.get('username').trim().toLowerCase(),
+        password: fd.get('password'), code: fd.get('code') || '' }));
       toast('注册成功，欢迎！', 'ok');
     } catch (err) { handleErr(err); busy(btn, false); }
   }
 
-  if (kind === 'add-event') {
-    const pid = f.dataset.id;
-    const content = fd.get('content').trim();
-    const ek = fd.get('kind');
-    const attachInput = f.querySelector('[name=attach]');
-    const attachFile = attachInput?.files?.[0] || null;
-    if (!content && ek !== 'submit' && !attachFile) return toast('请填写内容或附带文件', 'error');
-    if (attachFile && attachFile.size > cfg.MAX_FILE_MB * 1024 * 1024) {
-      return toast(`附件超过 ${cfg.MAX_FILE_MB} MB 限制`, 'error');
-    }
-    const stage = fd.get('stage_sync');
-    busy(btn, true, '提交中…');
-    const ok = await run(async () => {
-      if (attachFile) {
-        const saved = await api.uploadFile(pid, attachFile, content.slice(0, 60) || (EVENT_KINDS[ek]?.label || '附件'));
-        if (saved?.id && previewKind(attachFile.name)) UI.preview[pid] = saved.id;
-      }
-      await api.addEvent({
-        patent_id: pid,
-        kind: ek,
-        content: content || (attachFile ? `上传附件：${attachFile.name}` : ''),
-        happened_on: fd.get('happened_on') || today(),
-      });
-      if (stage && patent(pid).stage !== stage) await api.updatePatent(pid, { stage });
-    }, patent(pid).owner_id === S.me.id ? '已添加记录' : '意见已提交，已同步到撰写人的进展记录', { softDetail: pid });
-    busy(btn, false);
-    if (ok) {
-      f.querySelector('[name=content]').value = '';
-      if (attachInput) attachInput.value = '';
-      const nameEl = f.querySelector('[data-attach-name]');
-      const clr = f.querySelector('[data-action=clear-attach]');
-      if (nameEl) nameEl.textContent = '';
-      if (clr) clr.hidden = true;
-    }
-  }
+  if (kind === 'add-event') await submitRecord(f, fd, btn);
 
   if (kind === 'roster-add') {
     const name = fd.get('name').trim();
     if (!name) return;
-    if (S.roster.some((r) => r.name.toLowerCase() === name.toLowerCase())) return toast('名单里已有同名记录', 'error');
     busy(btn, true, '添加中…');
-    await run(() => api.addRoster({ name, aliases: parseAliases(fd.get('aliases')), role: fd.get('role') }), `已把 ${name} 加入名单`);
+    await run(() => api.addRoster({ name, aliases: parseAliases(fd.get('aliases')), ...parseIdentity(fd.get('identity')) }), `已把 ${name} 加入名单`);
     busy(btn, false);
   }
 
@@ -1981,6 +2451,54 @@ root.addEventListener('submit', async (e) => {
     busy(btn, false);
   }
 });
+
+async function submitRecord(f, fd, btn) {
+  const p = patent(f.dataset.id);
+  const mine = p.owner_id === S.me.id;
+  const content = fd.get('content').trim();
+  const kind = fd.get('kind');
+  const files = [...(f.attach?.files || [])];
+  const suggest = { stage: fd.get('s_stage') || '', due_date: fd.get('s_due') || '', application_no: (fd.get('s_no') || '').trim() };
+  const hasSuggest = Object.values(suggest).some(Boolean);
+  if (!content && kind !== 'submit' && !files.length && !hasSuggest) return toast('请填写内容或附带文件', 'error');
+  if (tooBig(files).length) return;
+
+  const visibility = fd.get('visibility') || undefined;
+  const stage = fd.get('stage_sync');
+  const patch = {
+    ...(visibility === 'shared' && p.agency_id && !p.agency_visible && canEdit(p) ? { agency_visible: true } : {}),
+    ...(stage && p.stage !== stage ? { stage } : {}),
+  };
+  const waiting = mine ? logic.pendingLanes(p).length : 0;
+  const reply_to = replyIds(p);
+  let warn = '';
+  busy(btn, true, '提交中…');
+  const ok = await run(async () => {
+    const saved = await api.addRecord({
+      patent_id: p.id, kind, content: content || (files.length ? `上传附件：${files.map((x) => x.name).join('、')}` : ''),
+      happened_on: fd.get('happened_on') || today(), visibility, reply_to, suggest: hasSuggest ? suggest : null,
+    }, files, (i, pct) => { btn.textContent = `上传 ${files.length > 1 ? `${i + 1}/${files.length} ` : ''}${pct}%`; });
+    delete UI.reply[p.id];
+    UI.attachOf = saved?.id;
+    // 记录已经写进去了：后面这步失败只提示，不让人重复提交一遍
+    if (Object.keys(patch).length) await api.updatePatent(p.id, patch).catch((e) => { warn = e.message; });
+  }, null, { softDetail: p.id });
+  busy(btn, false);
+  if (!ok) return;
+  if (warn) toast(`记录已添加，但阶段没有改成功：${warn}`, 'error');
+  else toast(!mine ? '意见已提交，已同步到撰写人的进展记录'
+    : waiting > 1 && !reply_to.length ? '已添加记录。还有意见没处理：在记录框上方选这次在回复谁，或点「知道了」' : '已添加记录', 'ok');
+  f.content.value = '';
+  if (f.attach) f.attach.value = '';
+  f.querySelector('[data-attach-name]').textContent = '';
+  f.querySelector('[data-action=clear-attach]').hidden = true;
+  const d = f.querySelector('.ef-suggest');
+  if (d) { d.open = false; d.querySelectorAll('select, input').forEach((x) => { x.value = ''; }); }
+  delete f.visibility?.dataset.touched;
+  // 刚附带的文件直接显示在预览框
+  const fresh = files.length && filesOf(p.id).filter((x) => x.event_id === UI.attachOf && previewKind(x.name)).pop();   // 最先选的那个
+  if (fresh) { UI.preview[p.id] = fresh.id; refreshDetailSoft(p.id); } else refreshReply(patent(p.id) || p);
+}
 
 // 记住「全部动态」展开状态（toggle 事件不冒泡，用捕获）
 root.addEventListener('toggle', (e) => {

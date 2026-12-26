@@ -1,30 +1,108 @@
 -- =====================================================================
---  专利进度看板 · Supabase 数据库初始化 / 升级脚本
+--  专利进度看板 · Supabase 数据库初始化 / 升级脚本（v3：多代理机构隔离）
 --  用法：Supabase 控制台 → SQL Editor → New query → 粘贴全部 → Run
 --  可重复执行：新项目直接建表；旧版本会自动迁移，不会清空数据
+--
+--  权限模型
+--    课题组成员（agency_id 为空）  能看全部条目；能改什么由角色决定
+--    代理机构成员（agency_id 非空）只能看「分配给本机构、且已开放」的条目，
+--                                  并且只能看其中标为「对外共享」的记录和文件；
+--                                  只能提意见 / 备注 / 传文件，不能改条目
+--    账号停用、机构停用、会话被踢出  旧令牌立即什么都读不到
 -- =====================================================================
 
--- ---------- 0. 角色（权限模板，管理员可在网页「管理 → 角色」里修改） ----------
+-- ---------- 0. 准备：内部函数放在不对外暴露的 private 里 ----------
+create schema if not exists private;
+revoke all on schema private from public;
+grant usage on schema private to authenticated, service_role;
+
+-- 先拆掉旧版的策略、触发器、函数。策略之间是「或」的关系，
+-- 只要残留一条旧的「登录即可读」，后面的隔离就全部失效，所以按表整体清掉再重建
+do $$
+declare
+  r record;
+  f text;
+begin
+  for r in
+    select schemaname, tablename, policyname from pg_policies
+    where (schemaname = 'public' and tablename in
+            ('roles','agencies','profiles','roster','app_settings','patents','events','files','notice_marks'))
+       or (schemaname = 'storage' and tablename = 'objects'
+            and (coalesce(qual, '') || coalesce(with_check, '')) like '%patent-files%')
+  loop
+    execute format('drop policy %I on %I.%I', r.policyname, r.schemaname, r.tablename);
+  end loop;
+
+  for r in
+    select t.tgname, c.relname from pg_trigger t
+    join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
+    where not t.tgisinternal and n.nspname = 'public'
+      and t.tgname in ('guard_profile_update','profiles_keep_manager','roles_keep_manager','patents_touch',
+                       'guard_event_update','guard_file_update',
+                       'pt_guard','pt_touch','pt_log_stage','pt_agency_changed','pt_owner_changed','pt_keep_manager','pt_keep_name')
+  loop
+    execute format('drop trigger %I on public.%I', r.tgname, r.relname);
+  end loop;
+
+  foreach f in array array[
+    'public.is_admin()', 'public.perm(text)', 'public.can_write_patent_path(text)', 'public.can_write_patent(uuid)',
+    'public.guard_profile_update()', 'public.guard_event_update()', 'public.guard_file_update()',
+    'public.ensure_manager_exists()', 'public.touch_updated_at()',
+    'public.mark_seen(uuid[])', 'public.delete_member(uuid,uuid)']
+  loop
+    begin
+      execute 'drop function if exists ' || f;
+    exception when dependent_objects_still_exist then
+      raise notice '旧函数 % 仍被其他对象引用，已保留', f;
+    end;
+  end loop;
+end $$;
+
+-- ---------- 1. 角色（权限模板，管理员可在网页「管理 → 角色与权限」里修改） ----------
 create table if not exists public.roles (
   key          text primary key,                 -- 内部标识，建好后不再修改
   label        text not null,                    -- 显示名称
   description  text not null default '',
-  can_own      boolean not null default false,   -- 可撰写条目：新建 / 修改 / 删除自己名下的条目，上报进度
-  can_comment  boolean not null default false,   -- 可审核：对所有条目提出意见、批注、备注，上传批注文件
-  can_edit_all boolean not null default false,   -- 可修改所有人的条目（含删除别人的记录和文件）
-  can_manage   boolean not null default false,   -- 可管理账号、名单、角色和设置
+  can_own      boolean not null default false,   -- 可撰写：新建 / 修改 / 删除自己名下的条目，上报进度
+  can_comment  boolean not null default false,   -- 可审核：对看得到的条目提出意见、批注、备注，上传批注文件
+  can_edit_all boolean not null default false,   -- 可修改所有人的条目（含删除别人的记录和文件、管理回收站）
+  can_manage   boolean not null default false,   -- 可管理账号、名单、合作机构、角色和设置
   on_board     boolean not null default false,   -- 新账号默认在首页显示成员卡片
   sort_order   int not null default 0,
   created_at   timestamptz not null default now()
 );
 
 insert into public.roles (key, label, description, can_own, can_comment, can_edit_all, can_manage, on_board, sort_order) values
-  ('student', '学生',            '撰写自己的条目、上报进度；可查看所有人的进度（只读）', true,  false, false, false, true,  1),
-  ('teacher', '老师 / 专利中心', '对所有条目提出意见和批注；不能修改或删除别人的条目',   false, true,  false, false, false, 2),
-  ('admin',   '管理员',          '管理账号、名单、角色；可修改所有条目',                 true,  true,  true,  true,  true,  3)
+  ('student', '学生',        '撰写自己的条目、上报进度；可查看所有人的进度（只读）',             true,  false, false, false, true,  1),
+  ('teacher', '老师 / 导师', '对所有条目提出批注和意见；不能修改或删除别人的条目',               false, true,  false, false, false, 2),
+  ('admin',   '管理员',      '管理账号、名单、合作机构、角色；可修改所有条目',                   true,  true,  true,  true,  true,  3),
+  ('agency',  '代理机构',    '只能看到交给本机构的条目，可提意见、传文件；看不到其他条目和人员', false, true,  false, false, false, 9)
 on conflict (key) do nothing;
 
--- ---------- 1. 成员（与登录账号一一对应） ----------
+-- 旧版把导师和专利中心混在同一个角色里，现在拆开（只改没被手动改过的默认名称）
+update public.roles set label = '老师 / 导师', description = '对所有条目提出批注和意见；不能修改或删除别人的条目'
+where key = 'teacher' and label = '老师 / 专利中心';
+
+-- 「代理机构」角色永远不能带撰写 / 修改所有 / 管理权限
+update public.roles set can_own = false, can_edit_all = false, can_manage = false, on_board = false
+where key = 'agency' and (can_own or can_edit_all or can_manage or on_board);
+alter table public.roles drop constraint if exists roles_agency_flags;
+alter table public.roles add constraint roles_agency_flags
+  check (key <> 'agency' or not (can_own or can_edit_all or can_manage));
+
+-- ---------- 2. 合作机构（专利代理机构） ----------
+create table if not exists public.agencies (
+  id         uuid primary key default gen_random_uuid(),
+  name       text not null check (btrim(name) <> ''),
+  contact    text not null default '',           -- 联系方式（仅课题组内部可见）
+  note       text not null default '',           -- 内部备注（仅课题组内部可见）
+  is_active  boolean not null default true,      -- 停用后，该机构所有账号立即失去访问权限
+  sort_order int not null default 0,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists agencies_name_uniq on public.agencies (lower(btrim(name)));
+
+-- ---------- 3. 成员（与登录账号一一对应） ----------
 create table if not exists public.profiles (
   id            uuid primary key references auth.users(id) on delete cascade,
   name          text not null,
@@ -34,52 +112,12 @@ create table if not exists public.profiles (
   sort_order    int not null default 0,
   created_at    timestamptz not null default now()
 );
+alter table public.profiles add column if not exists username  text;
+alter table public.profiles add column if not exists agency_id uuid references public.agencies(id) on delete restrict;
+alter table public.profiles add column if not exists is_active boolean not null default true;
+create index if not exists profiles_agency_idx on public.profiles(agency_id);
 
--- 当前用户是否拥有某项权限：own / comment / edit_all / manage
-create or replace function public.perm(flag text)
-returns boolean
-language sql stable security definer set search_path = public
-as $$
-  select coalesce((
-    select case flag
-      when 'own'      then r.can_own
-      when 'comment'  then r.can_comment
-      when 'edit_all' then r.can_edit_all
-      when 'manage'   then r.can_manage
-      else false end
-    from public.profiles p join public.roles r on r.key = p.role
-    where p.id = (select auth.uid())), false);
-$$;
-revoke execute on function public.perm(text) from public, anon;
-grant execute on function public.perm(text) to authenticated;
-
-create or replace function public.is_admin()
-returns boolean
-language sql stable security definer set search_path = public
-as $$ select public.perm('manage'); $$;
-revoke execute on function public.is_admin() from public, anon;
-grant execute on function public.is_admin() to authenticated;
-
--- 普通成员只能改自己的显示名；角色、首页显示、排序只有管理者能改
-create or replace function public.guard_profile_update()
-returns trigger
-language plpgsql security definer set search_path = public
-as $$
-begin
-  -- auth.uid() 为空 = 在 SQL Editor / 服务端直接执行，放行
-  if auth.uid() is not null and not public.perm('manage') and (
-       new.role is distinct from old.role
-    or new.show_on_board is distinct from old.show_on_board
-    or new.sort_order is distinct from old.sort_order
-    or new.username is distinct from old.username) then
-    raise exception '只有管理员可以修改角色、显示与排序';
-  end if;
-  return new;
-end;
-$$;
-
--- 旧版本迁移：角色由固定的 admin/member 改为引用 roles 表
-alter table public.profiles add column if not exists username text;
+-- 更早版本迁移：角色由固定的 admin/member 改为引用 roles 表
 alter table public.profiles drop constraint if exists profiles_role_check;
 alter table public.profiles alter column role set default 'student';
 update public.profiles set role = 'student' where role = 'member' or role not in (select key from public.roles);
@@ -93,22 +131,11 @@ end $$;
 update public.profiles p set username = split_part(u.email, '@', 1)
 from auth.users u where u.id = p.id and p.username is null;
 
--- 至少保留一位可管理的成员
-create or replace function public.ensure_manager_exists()
-returns trigger
-language plpgsql security definer set search_path = public
-as $$
-begin
-  if exists (select 1 from public.profiles) and not exists (
-    select 1 from public.profiles p join public.roles r on r.key = p.role where r.can_manage
-  ) then
-    raise exception '至少需要保留一位拥有「管理」权限的成员';
-  end if;
-  return null;
-end;
-$$;
+-- 「代理机构」角色 ⇔ 归属某家机构，两边必须一致，避免误配成越权账号
+alter table public.profiles drop constraint if exists profiles_agency_role;
+alter table public.profiles add constraint profiles_agency_role check ((role = 'agency') = (agency_id is not null));
 
--- ---------- 2. 人员名单（只有名单里的人可以自助注册；一个人可有多个别名） ----------
+-- ---------- 4. 人员名单（名单里的课题组成员可以自助注册；一个人可有多个别名） ----------
 create table if not exists public.roster (
   id         uuid primary key default gen_random_uuid(),
   name       text not null,
@@ -118,16 +145,20 @@ create table if not exists public.roster (
   note       text not null default '',
   created_at timestamptz not null default now()
 );
+alter table public.roster add column if not exists agency_id uuid references public.agencies(id) on delete restrict;
+alter table public.roster add column if not exists locked    boolean not null default false;  -- 账号被删除后自动锁定，禁止自助重新注册
 create unique index if not exists roster_name_uniq on public.roster (lower(name));
+alter table public.roster drop constraint if exists roster_agency_role;
+alter table public.roster add constraint roster_agency_role check ((role = 'agency') = (agency_id is not null));
 
 -- 已有账号自动补进名单
-insert into public.roster (name, role, user_id)
-select p.name, p.role, p.id from public.profiles p
+insert into public.roster (name, role, user_id, agency_id)
+select p.name, p.role, p.id, p.agency_id from public.profiles p
 where not exists (select 1 from public.roster r where r.user_id = p.id)
   and not exists (select 1 from public.roster r where lower(r.name) = lower(p.name))
 on conflict do nothing;
 
--- ---------- 3. 站点设置（注册码等） ----------
+-- ---------- 5. 站点设置（注册码等） ----------
 create table if not exists public.app_settings (
   key        text primary key,
   value      text not null default '',
@@ -135,78 +166,7 @@ create table if not exists public.app_settings (
 );
 insert into public.app_settings (key, value) values ('register_code', '') on conflict (key) do nothing;
 
--- ---------- 4. 新账号 → 自动建成员记录，并与名单关联 ----------
-create or replace function public.handle_new_user()
-returns trigger
-language plpgsql security definer set search_path = public
-as $$
-declare
-  v_rid  uuid;
-  r      public.roster%rowtype;
-  v_name text;
-  v_role text;
-begin
-  begin
-    v_rid := nullif(new.raw_user_meta_data->>'roster_id', '')::uuid;
-  exception when others then
-    v_rid := null;
-  end;
-  if v_rid is not null then
-    select * into r from public.roster where id = v_rid for update;
-    if r.id is null or r.user_id is not null then
-      raise exception '该名单记录已注册或不存在';
-    end if;
-  end if;
-  if r.id is null then
-    v_name := coalesce(nullif(new.raw_user_meta_data->>'name', ''), split_part(new.email, '@', 1));
-    select * into r from public.roster
-    where user_id is null
-      and (lower(name) = lower(v_name) or lower(v_name) = any (select lower(a) from unnest(aliases) a))
-    limit 1;
-  end if;
-
-  v_name := coalesce(r.name, nullif(new.raw_user_meta_data->>'name', ''), split_part(new.email, '@', 1));
-  v_role := coalesce(r.role, 'student');
-
-  insert into public.profiles (id, name, username, role, show_on_board)
-  values (new.id, v_name, split_part(new.email, '@', 1), v_role,
-          coalesce((select on_board from public.roles where key = v_role), true))
-  on conflict (id) do nothing;
-
-  if r.id is not null then
-    update public.roster set user_id = new.id where id = r.id and user_id is null;
-  end if;
-  return new;
-end;
-$$;
-
-drop trigger if exists on_auth_user_created on auth.users;
-create trigger on_auth_user_created
-  after insert on auth.users
-  for each row execute function public.handle_new_user();
-
--- 先建账号、后跑脚本的情况：补建成员记录
-insert into public.profiles (id, name, username)
-select u.id, coalesce(nullif(u.raw_user_meta_data->>'name', ''), split_part(u.email, '@', 1)), split_part(u.email, '@', 1)
-from auth.users u
-on conflict (id) do nothing;
-
-drop trigger if exists guard_profile_update on public.profiles;
-create trigger guard_profile_update
-  before update on public.profiles
-  for each row execute function public.guard_profile_update();
-
-drop trigger if exists profiles_keep_manager on public.profiles;
-create trigger profiles_keep_manager
-  after update of role on public.profiles
-  for each row execute function public.ensure_manager_exists();
-
-drop trigger if exists roles_keep_manager on public.roles;
-create trigger roles_keep_manager
-  after update or delete on public.roles
-  for each row execute function public.ensure_manager_exists();
-
--- ---------- 5. 条目（专利 / 软著 等） ----------
+-- ---------- 6. 条目（专利 / 软著 等） ----------
 create table if not exists public.patents (
   id          uuid primary key default gen_random_uuid(),
   title       text not null,
@@ -220,60 +180,39 @@ create table if not exists public.patents (
   created_at  timestamptz not null default now(),
   updated_at  timestamptz not null default now()
 );
-create index if not exists patents_owner_idx on public.patents(owner_id);
+alter table public.patents add column if not exists agency_id      uuid references public.agencies(id) on delete restrict;  -- 空 = 不对任何代理机构开放
+alter table public.patents add column if not exists agency_visible boolean not null default true;   -- 已分配但暂不开放时为 false
+alter table public.patents add column if not exists application_no text not null default '';        -- 申请号 / 登记号
+alter table public.patents add column if not exists deleted_at     timestamptz;                     -- 回收站
+alter table public.patents add column if not exists deleted_by     uuid references public.profiles(id) on delete set null;
+create index if not exists patents_owner_idx  on public.patents(owner_id);
+create index if not exists patents_agency_idx on public.patents(agency_id);
 
-create or replace function public.touch_updated_at()
-returns trigger language plpgsql set search_path = public as $$
-begin
-  new.updated_at = now();
-  return new;
-end;
-$$;
-
-drop trigger if exists patents_touch on public.patents;
-create trigger patents_touch before update on public.patents
-  for each row execute function public.touch_updated_at();
-
--- ---------- 6. 进展记录（提交 / 专利中心意见 / 老师批注 / 新版本 / 备注） ----------
+-- ---------- 7. 进展记录 ----------
 create table if not exists public.events (
   id          uuid primary key default gen_random_uuid(),
   patent_id   uuid not null references public.patents(id) on delete cascade,
-  kind        text not null check (kind in ('submit', 'feedback', 'advisor', 'revise', 'note')),
+  kind        text not null,
   content     text not null default '',
-  happened_on date not null default current_date,
+  happened_on date not null default (now() at time zone 'Asia/Shanghai')::date,
   author_id   uuid default auth.uid() references public.profiles(id) on delete set null,
   created_at  timestamptz not null default now()
 );
+alter table public.events add column if not exists agency_id uuid references public.agencies(id) on delete restrict;  -- 作者当时所属的机构（空 = 课题组）
+alter table public.events add column if not exists reply_to    uuid[];   -- 撰写人这条记录在回复哪几条意见（意见或文件的 id）；空值 = 旧数据，视为回复了此前全部意见
+alter table public.events add column if not exists suggest     jsonb;    -- 审核人的建议：阶段 / 申请号 / 截止日期，由撰写人或管理员采纳
+alter table public.events add column if not exists author_name text;     -- 作者账号被删除时留下的姓名
+alter table public.events alter column happened_on set default (now() at time zone 'Asia/Shanghai')::date;
+-- submit 提交专利中心 | feedback 专利中心意见 | advisor 老师批注 | revise 修改/新版本 | note 备注
+-- stage 阶段变更、assign 分配变更（合作机构 / 撰写人）由系统自动记录，不能手工添加
+alter table public.events drop constraint if exists events_kind_check;
+alter table public.events add constraint events_kind_check
+  check (kind in ('submit', 'feedback', 'advisor', 'revise', 'note', 'stage', 'assign'));
 create index if not exists events_patent_idx on public.events(patent_id);
 create index if not exists events_patent_order_idx on public.events(patent_id, happened_on desc, created_at desc);
 create index if not exists events_author_idx on public.events(author_id);
 
--- 防止绕过前端篡改记录所属条目、作者或无权限的记录类型
-create or replace function public.guard_event_update()
-returns trigger
-language plpgsql security definer set search_path = public
-as $$
-begin
-  if auth.uid() is not null and not public.perm('edit_all') then
-    if new.patent_id is distinct from old.patent_id
-       or new.author_id is distinct from old.author_id
-       or new.created_at is distinct from old.created_at then
-      raise exception '不能修改记录所属条目或作者';
-    end if;
-    if not public.can_write_patent(old.patent_id)
-       and not (public.perm('comment') and new.kind in ('feedback', 'advisor', 'note')) then
-      raise exception '没有权限修改为该记录类型';
-    end if;
-  end if;
-  return new;
-end;
-$$;
-drop trigger if exists guard_event_update on public.events;
-create trigger guard_event_update
-  before update on public.events
-  for each row execute function public.guard_event_update();
-
--- ---------- 7. 文件（实体在 Storage 的 patent-files 桶） ----------
+-- ---------- 8. 文件（实体在 Storage 的 patent-files 桶） ----------
 create table if not exists public.files (
   id           uuid primary key default gen_random_uuid(),
   patent_id    uuid not null references public.patents(id) on delete cascade,
@@ -285,78 +224,673 @@ create table if not exists public.files (
   uploaded_by  uuid default auth.uid() references public.profiles(id) on delete set null,
   created_at   timestamptz not null default now()
 );
+alter table public.files add column if not exists agency_id     uuid references public.agencies(id) on delete restrict;
+alter table public.files add column if not exists event_id      uuid references public.events(id) on delete set null;  -- 随哪条记录一起提交的附件
+alter table public.files add column if not exists reply_to      uuid[];   -- 含义同 events.reply_to
+alter table public.files add column if not exists uploader_name text;     -- 上传者账号被删除时留下的姓名
+create index if not exists files_event_idx on public.files(event_id);
 create index if not exists files_patent_idx on public.files(patent_id);
 create index if not exists files_uploader_idx on public.files(uploaded_by);
+-- 存储路径必须是「本条目id/文件名」，不能把别处的文件登记到自己名下
+alter table public.files drop constraint if exists files_path_matches_patent;
+alter table public.files add constraint files_path_matches_patent
+  check (storage_path ~ ('^' || patent_id::text || '/[^/]+$')) not valid;
 
--- 普通用户更新文件记录时只允许改备注
-create or replace function public.guard_file_update()
-returns trigger
-language plpgsql security definer set search_path = public
-as $$
+-- 可见范围：internal 仅课题组 | shared 合作机构也能看
+-- 存量数据只在第一次加这一列时判断一次，以后重跑脚本不会再动：
+--   老师批注 → 仅内部；已经交过专利中心的条目 → 对外共享；其余 → 仅内部
+do $$
+declare
+  handed uuid[];
 begin
-  if auth.uid() is not null and not public.perm('edit_all') then
-    if new.patent_id is distinct from old.patent_id
-       or new.name is distinct from old.name
-       or new.storage_path is distinct from old.storage_path
-       or new.size is distinct from old.size
-       or new.mime is distinct from old.mime
-       or new.uploaded_by is distinct from old.uploaded_by
-       or new.created_at is distinct from old.created_at then
-      raise exception '只能修改文件备注';
-    end if;
-  end if;
-  return new;
-end;
-$$;
-drop trigger if exists guard_file_update on public.files;
-create trigger guard_file_update
-  before update on public.files
-  for each row execute function public.guard_file_update();
+  if not exists (select 1 from information_schema.columns
+                 where table_schema = 'public' and table_name = 'events' and column_name = 'visibility') then
+    select coalesce(array_agg(p.id), '{}') into handed from public.patents p
+    where p.stage in ('交专利中心审核', '返回修改', '已提交受理', '已授权/登记')
+       or exists (select 1 from public.events e where e.patent_id = p.id and e.kind in ('submit', 'feedback'));
 
--- ---------- 7b. 通知已读标记（审核人「忽略」某条目的新动态；每人一份） ----------
+    alter table public.events add column visibility text;
+    update public.events set visibility =
+      case when kind <> 'advisor' and patent_id = any (handed) then 'shared' else 'internal' end;
+    alter table public.events alter column visibility set not null;
+
+    alter table public.files add column visibility text;
+    update public.files set visibility = case when patent_id = any (handed) then 'shared' else 'internal' end;
+    alter table public.files alter column visibility set not null;
+  end if;
+end $$;
+alter table public.events drop constraint if exists events_visibility_check;
+alter table public.events add constraint events_visibility_check check (visibility in ('internal', 'shared'));
+alter table public.files drop constraint if exists files_visibility_check;
+alter table public.files add constraint files_visibility_check check (visibility in ('internal', 'shared'));
+
+-- ---------- 9. 已读标记（每人一份；lane 为空 = 整篇，否则只针对某一位审阅人 / 某一家机构） ----------
 create table if not exists public.notice_marks (
   user_id   uuid not null default auth.uid() references public.profiles(id) on delete cascade,
   patent_id uuid not null references public.patents(id) on delete cascade,
   seen_at   timestamptz not null default now(),
   primary key (user_id, patent_id)
 );
+do $$
+begin
+  if not exists (select 1 from information_schema.columns
+                 where table_schema = 'public' and table_name = 'notice_marks' and column_name = 'lane') then
+    alter table public.notice_marks add column lane text not null default '';
+    alter table public.notice_marks drop constraint notice_marks_pkey;
+    alter table public.notice_marks add primary key (user_id, patent_id, lane);
+  end if;
+end $$;
 
--- ---------- 8. 权限（RLS） ----------
--- 能否修改某个条目：有「修改所有条目」权限，或「可撰写」且是撰写人本人
-create or replace function public.can_write_patent(pid uuid)
+-- =====================================================================
+--  判断权限用的内部函数
+-- =====================================================================
+
+-- 当前会话是否仍然有效：退出登录、改密码、被踢出后，旧令牌立即失效，不用等它自然过期
+-- 万一数据库角色看不到 auth.sessions（没有权限，或行被 RLS 挡住），就退回只看账号是否启用，不会把所有人锁在外面
+create or replace function private.session_alive()
 returns boolean
-language sql stable security definer set search_path = public
+language plpgsql stable security definer set search_path = ''
 as $$
-  select public.perm('edit_all')
-      or (public.perm('own') and exists (select 1 from public.patents where id = pid and owner_id = (select auth.uid())));
+declare
+  v_sid text := auth.jwt() ->> 'session_id';
+begin
+  if v_sid is null or row_security_active('auth.sessions') then return true; end if;
+  return exists (select 1 from auth.sessions s where s.id = v_sid::uuid);
+exception when insufficient_privilege or undefined_table or undefined_column or invalid_text_representation then
+  return true;
+end;
 $$;
-revoke execute on function public.can_write_patent(uuid) from public, anon;
-grant execute on function public.can_write_patent(uuid) to authenticated;
 
--- 存储路径形如 <条目id>/<文件名>
-create or replace function public.can_write_patent_path(objname text)
+-- 账号在用（本人未停用，所属机构也未停用）
+create or replace function private.is_active_user()
 returns boolean
-language sql stable security definer set search_path = public
+language sql stable security definer set search_path = ''
+as $$
+  select exists (
+    select 1 from public.profiles p left join public.agencies a on a.id = p.agency_id
+    where p.id = auth.uid() and p.is_active and coalesce(a.is_active, true)
+  ) and private.session_alive();
+$$;
+
+-- 当前用户所属机构；课题组成员和失效账号返回空
+create or replace function private.my_agency_id()
+returns uuid
+language sql stable security definer set search_path = ''
+as $$
+  select p.agency_id from public.profiles p where p.id = auth.uid() and private.is_active_user();
+$$;
+
+create or replace function private.is_internal()
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select private.is_active_user()
+     and exists (select 1 from public.profiles p where p.id = auth.uid() and p.agency_id is null);
+$$;
+
+-- 当前用户是否拥有某项权限：own / comment / edit_all / manage
+create or replace function private.perm(flag text)
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select private.is_active_user() and coalesce((
+    select case flag
+      when 'own'      then r.can_own
+      when 'comment'  then r.can_comment
+      when 'edit_all' then r.can_edit_all
+      when 'manage'   then r.can_manage
+      else false end
+    from public.profiles p join public.roles r on r.key = p.role
+    where p.id = auth.uid()), false);
+$$;
+
+create or replace function private.can_read_patent(pid uuid)
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select exists (select 1 from public.patents p where p.id = pid and (
+    (private.is_internal() and (p.deleted_at is null or private.perm('edit_all')))
+    or (p.deleted_at is null and p.agency_visible and p.agency_id = private.my_agency_id())));
+$$;
+
+-- 已经开放给我所属机构的条目（课题组成员得到空集）
+create or replace function private.my_agency_patents()
+returns setof uuid
+language sql stable security definer set search_path = ''
+as $$
+  select p.id from public.patents p
+  where p.deleted_at is null and p.agency_visible and p.agency_id = private.my_agency_id();
+$$;
+
+create or replace function private.owner_of(pid uuid)
+returns uuid
+language sql stable security definer set search_path = ''
+as $$ select p.owner_id from public.patents p where p.id = pid; $$;
+
+-- 能改条目：「可修改所有」，或「可撰写」且是撰写人本人（回收站里的不能改）
+create or replace function private.can_write_patent(pid uuid)
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select exists (select 1 from public.patents p where p.id = pid and p.deleted_at is null
+    and (private.perm('edit_all') or (private.perm('own') and p.owner_id = auth.uid())));
+$$;
+
+-- 能提意见：有「可审核」，并且看得到这篇
+create or replace function private.can_comment_patent(pid uuid)
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select private.perm('comment') and private.can_read_patent(pid)
+     and exists (select 1 from public.patents p where p.id = pid and p.deleted_at is null);
+$$;
+
+-- 没有指定可见范围时的默认值：代理写的 → 共享；老师批注、备注 → 仅内部；其余看这篇是否已对机构开放
+create or replace function private.default_visibility(pid uuid, p_kind text, p_agency uuid)
+returns text
+language sql stable security definer set search_path = ''
 as $$
   select case
-    when split_part(objname, '/', 1) ~ '^[0-9a-fA-F-]{36}$'
-      then public.can_write_patent(split_part(objname, '/', 1)::uuid)
-    else public.perm('edit_all')
-  end;
+    when p_agency is not null then 'shared'
+    when p_kind in ('advisor', 'note') then 'internal'
+    when exists (select 1 from public.patents p where p.id = pid and p.agency_id is not null and p.agency_visible) then 'shared'
+    else 'internal' end;
 $$;
-revoke execute on function public.can_write_patent_path(text) from public, anon;
-grant execute on function public.can_write_patent_path(text) to authenticated;
 
-revoke all on public.roles, public.profiles, public.roster, public.app_settings,
-              public.patents, public.events, public.files, public.notice_marks from anon;
-grant select, insert, update, delete on public.roles, public.profiles, public.roster, public.app_settings,
-              public.patents, public.events, public.files, public.notice_marks to authenticated;
--- 账号服务（Edge Function）用 service_role 访问这些表；新版 Supabase 不再默认授权，需显式授予
-grant usage on schema public to service_role;
-grant select, insert, update, delete on public.roles, public.profiles, public.roster, public.app_settings,
-              public.patents, public.events, public.files, public.notice_marks to service_role;
+-- 阶段是否在网页配置的列表里（管理员打开网页时会自动把 config.js 的阶段同步到 app_settings；没同步过就不限制）
+create or replace function private.stage_ok(s text)
+returns boolean
+language plpgsql stable security definer set search_path = ''
+as $$
+declare
+  v text;
+begin
+  select value into v from public.app_settings where key = 'stages';
+  if coalesce(v, '') = '' then return true; end if;
+  return v::jsonb ? s;
+exception when others then
+  return true;
+end;
+$$;
+
+-- 显示名不能和别人的姓名、别名、显示名相同（防冒充，也避免按姓名登录时认错人）
+create or replace function private.name_taken(p_name text, p_uid uuid)
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select exists (select 1 from public.profiles p where p.id <> p_uid and lower(btrim(p.name)) = lower(btrim(p_name)))
+      or exists (select 1 from public.roster r where r.user_id is distinct from p_uid
+                 and (lower(btrim(r.name)) = lower(btrim(p_name))
+                      or exists (select 1 from unnest(r.aliases) a where lower(btrim(a)) = lower(btrim(p_name)))));
+$$;
+
+-- 存储里的文件是谁传的：missing 不存在 | mine 本人 | other 别人
+create or replace function private.object_state(p_path text)
+returns text
+language plpgsql stable security definer set search_path = ''
+as $$
+declare
+  v_owner text;
+begin
+  select coalesce(o.owner_id, auth.uid()::text) into v_owner
+  from storage.objects o where o.bucket_id = 'patent-files' and o.name = p_path;
+  if not found then return 'missing'; end if;
+  return case when v_owner = auth.uid()::text then 'mine' else 'other' end;
+exception when insufficient_privilege or undefined_column then
+  return 'mine';
+end;
+$$;
+
+create or replace function private.is_valid_owner(uid uuid)
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select exists (select 1 from public.profiles p join public.roles r on r.key = p.role
+    where p.id = uid and p.is_active and p.agency_id is null and (r.can_own or r.can_edit_all));
+$$;
+
+-- 审核人的建议只保留三个字段，其余丢弃
+create or replace function private.clean_suggest(s jsonb)
+returns jsonb
+language plpgsql immutable set search_path = ''
+as $$
+declare
+  r jsonb := '{}'::jsonb;
+  v text;
+begin
+  if s is null or jsonb_typeof(s) <> 'object' then return null; end if;
+  v := btrim(coalesce(s ->> 'stage', ''));
+  if v <> '' then r := r || jsonb_build_object('stage', left(v, 30)); end if;
+  v := btrim(coalesce(s ->> 'application_no', ''));
+  if v <> '' then r := r || jsonb_build_object('application_no', left(v, 60)); end if;
+  v := btrim(coalesce(s ->> 'due_date', ''));
+  if v ~ '^\d{4}-\d{2}-\d{2}$' then r := r || jsonb_build_object('due_date', v); end if;
+  return nullif(r, '{}'::jsonb);
+end;
+$$;
+
+-- =====================================================================
+--  触发器：防止绕过网页直接篡改
+--  约定：只有登录用户直接写表时（current_user = authenticated）才套用限制；
+--        SQL Editor、账号服务、下面的管理函数属于可信来源，直接放行
+-- =====================================================================
+
+-- ---------- 成员 ----------
+create or replace function private.guard_profile()
+returns trigger
+language plpgsql set search_path = ''
+as $$
+begin
+  if current_user <> 'authenticated' then return new; end if;
+  if new.id is distinct from old.id or new.username is distinct from old.username or new.created_at is distinct from old.created_at then
+    raise exception '不能修改账号标识';
+  end if;
+  if new.agency_id is distinct from old.agency_id or new.is_active is distinct from old.is_active then
+    raise exception '归属机构和停用状态请在「管理」页修改';
+  end if;
+  if not private.perm('manage') then
+    if new.role is distinct from old.role or new.show_on_board is distinct from old.show_on_board
+       or new.sort_order is distinct from old.sort_order then
+      raise exception '只有管理员可以修改角色、显示与排序';
+    end if;
+    if old.agency_id is not null and new.name is distinct from old.name then
+      raise exception '代理机构账号的显示名由管理员维护';
+    end if;
+  end if;
+  if new.name is distinct from old.name then
+    new.name := btrim(new.name);
+    if new.name = '' then raise exception '显示名不能为空'; end if;
+    if private.name_taken(new.name, new.id) then raise exception '「%」已经有人在用，请换一个', new.name; end if;
+  end if;
+  return new;
+end;
+$$;
+create trigger pt_guard before update on public.profiles
+  for each row execute function private.guard_profile();
+
+-- 账号被删除前，把姓名留在 TA 写过的记录和文件上，意见不会变成“无名氏”
+create or replace function private.keep_name()
+returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  update public.events set author_name = old.name where author_id = old.id;
+  update public.files set uploader_name = old.name where uploaded_by = old.id;
+  return old;
+end;
+$$;
+create trigger pt_keep_name before delete on public.profiles
+  for each row execute function private.keep_name();
+
+-- 至少保留一位在用的管理员
+create or replace function private.keep_manager()
+returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if exists (select 1 from public.profiles) and not exists (
+    select 1 from public.profiles p join public.roles r on r.key = p.role where r.can_manage and p.is_active
+  ) then
+    raise exception '至少需要保留一位在用的、拥有「管理」权限的成员';
+  end if;
+  return null;
+end;
+$$;
+create trigger pt_keep_manager after update of role, is_active on public.profiles
+  for each row execute function private.keep_manager();
+create trigger pt_keep_manager after update or delete on public.roles
+  for each row execute function private.keep_manager();
+
+-- ---------- 名单：别名去重、不允许和别人撞名；账号被删后自动锁定 ----------
+create or replace function private.guard_roster()
+returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_keys text[];
+  v_hit  text;
+  v_who  text;
+begin
+  new.name := btrim(new.name);
+  if new.name = '' then raise exception '姓名不能为空'; end if;
+  new.aliases := coalesce((
+    select array_agg(x.a order by x.ord) from (
+      select distinct on (lower(btrim(t.a))) btrim(t.a) as a, t.ord
+      from unnest(coalesce(new.aliases, '{}')) with ordinality as t(a, ord)
+      where btrim(t.a) <> '' and lower(btrim(t.a)) <> lower(new.name)
+      order by lower(btrim(t.a)), t.ord) x), '{}');
+  if tg_op = 'UPDATE' and old.user_id is not null and new.user_id is null then
+    new.locked := true;
+  end if;
+  if tg_op = 'INSERT' or new.name is distinct from old.name or new.aliases is distinct from old.aliases then
+    v_keys := array(select lower(k) from unnest(array_append(new.aliases, new.name)) k);
+    select k.key, r.name into v_hit, v_who
+    from public.roster r cross join lateral unnest(array_append(r.aliases, r.name)) as k(key)
+    where r.id <> new.id and lower(k.key) = any (v_keys) limit 1;
+    if v_hit is not null then
+      raise exception '「%」已经是名单里「%」的姓名或别名', v_hit, v_who;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+create trigger pt_guard before insert or update on public.roster
+  for each row execute function private.guard_roster();
+
+-- ---------- 条目 ----------
+create or replace function private.guard_patent()
+returns trigger
+language plpgsql set search_path = ''
+as $$
+declare
+  v_admin boolean;
+  v_mgr   boolean;
+begin
+  new.stage := btrim(new.stage);
+  if new.stage = '' or char_length(new.stage) > 30 or new.stage ~ '[[:cntrl:]]' then
+    raise exception '阶段名称不合法';
+  end if;
+  if current_user <> 'authenticated' then return new; end if;
+
+  if (tg_op = 'INSERT' or new.stage is distinct from old.stage) and not private.stage_ok(new.stage) then
+    raise exception '「%」不在阶段列表里；如果刚改过 config.js，请管理员先打开一次网页同步', new.stage;
+  end if;
+  v_admin := private.perm('edit_all');
+  v_mgr   := v_admin or private.perm('manage');
+
+  if tg_op = 'INSERT' then
+    new.created_by := auth.uid();
+    new.created_at := now();
+    new.updated_at := now();
+    new.deleted_at := null;
+    new.deleted_by := null;
+    if new.agency_id is not null and not v_mgr then
+      raise exception '合作机构由管理员分配';
+    end if;
+  else
+    if new.id is distinct from old.id or new.created_by is distinct from old.created_by
+       or new.created_at is distinct from old.created_at then
+      raise exception '不能修改创建人和创建时间';
+    end if;
+    if new.deleted_at is distinct from old.deleted_at or new.deleted_by is distinct from old.deleted_by then
+      raise exception '请使用「删除 / 恢复」操作';
+    end if;
+    if new.agency_id is distinct from old.agency_id and not v_mgr then   -- 「是否开放」撰写人自己也能切换
+      raise exception '合作机构由管理员分配';
+    end if;
+    if new.owner_id is distinct from old.owner_id and not v_admin then
+      raise exception '只有管理员可以更换撰写人';
+    end if;
+  end if;
+
+  if (tg_op = 'INSERT' or new.owner_id is distinct from old.owner_id) and not private.is_valid_owner(new.owner_id) then
+    raise exception '撰写人必须是在用的课题组成员';
+  end if;
+  return new;
+end;
+$$;
+create trigger pt_guard before insert or update on public.patents
+  for each row execute function private.guard_patent();
+
+create or replace function private.touch_updated_at()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+create trigger pt_touch before update of title, kind, owner_id, progress, stage, due_date, description, application_no on public.patents
+  for each row execute function private.touch_updated_at();
+
+-- 阶段每次变化都自动留一条记录：谁、什么时候、从哪改到哪。审核人的提醒也靠它
+create or replace function private.log_stage()
+returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  insert into public.events (patent_id, kind, content, author_id)
+  values (new.id, 'stage', old.stage || ' → ' || new.stage, auth.uid());
+  return null;
+end;
+$$;
+create trigger pt_log_stage after update of stage on public.patents
+  for each row when (old.stage is distinct from new.stage) execute function private.log_stage();
+
+-- 换机构 / 收回机构：课题组之前共享给旧机构的内容先全部收回为「仅内部」，
+-- 避免新机构看到和旧机构的往来；要给新机构看什么，由管理员重新勾选。每次变更都留一条内部记录
+create or replace function private.agency_changed()
+returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_old text := coalesce((select a.name from public.agencies a where a.id = old.agency_id), '未分配');
+  v_new text := coalesce((select a.name from public.agencies a where a.id = new.agency_id), '未分配');
+begin
+  if new.agency_id is distinct from old.agency_id then
+    if old.agency_id is not null then
+      update public.events set visibility = 'internal'
+      where patent_id = new.id and agency_id is null and visibility = 'shared';
+      update public.files set visibility = 'internal'
+      where patent_id = new.id and agency_id is null and visibility = 'shared';
+    end if;
+    insert into public.events (patent_id, kind, content, author_id, visibility)
+    values (new.id, 'assign', '合作机构：' || v_old || ' → ' || v_new
+            || case when new.agency_id is not null and not new.agency_visible then '（暂未开放）' else '' end, auth.uid(), 'internal');
+  else
+    insert into public.events (patent_id, kind, content, author_id, visibility)
+    values (new.id, 'assign', case when new.agency_visible then '已开放给 ' else '暂停开放给 ' end || v_new, auth.uid(), 'internal');
+  end if;
+  return null;
+end;
+$$;
+create trigger pt_agency_changed after update of agency_id, agency_visible on public.patents
+  for each row when (new.agency_id is distinct from old.agency_id
+                     or (new.agency_id is not null and new.agency_visible is distinct from old.agency_visible))
+  execute function private.agency_changed();
+
+-- 更换撰写人：留一条记录；原撰写人已经处理过的意见，不会在新撰写人那里重新变成“新意见”
+create or replace function private.owner_changed()
+returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_at timestamptz;
+begin
+  select max(t.at) into v_at from (
+    select e.created_at as at from public.events e
+    where e.patent_id = new.id and e.author_id = old.owner_id and e.reply_to is null and e.kind not in ('stage', 'assign')
+    union all select f.created_at from public.files f
+    where f.patent_id = new.id and f.uploaded_by = old.owner_id and f.reply_to is null) t;
+  insert into public.notice_marks (user_id, patent_id, lane, seen_at)
+  select new.owner_id, new.id, x.lane, max(x.at) from (
+    select '' as lane, v_at as at where v_at is not null
+    union all select m.lane, m.seen_at from public.notice_marks m where m.patent_id = new.id and m.user_id = old.owner_id) x
+  group by x.lane
+  on conflict (user_id, patent_id, lane) do update set seen_at = greatest(public.notice_marks.seen_at, excluded.seen_at);
+  insert into public.events (patent_id, kind, content, author_id, visibility)
+  values (new.id, 'assign', '撰写人：' || coalesce((select p.name from public.profiles p where p.id = old.owner_id), '—')
+          || ' → ' || coalesce((select p.name from public.profiles p where p.id = new.owner_id), '—'), auth.uid(), 'internal');
+  return null;
+end;
+$$;
+create trigger pt_owner_changed after update of owner_id on public.patents
+  for each row when (old.owner_id is distinct from new.owner_id) execute function private.owner_changed();
+
+-- ---------- 进展记录 ----------
+create or replace function private.guard_event()
+returns trigger
+language plpgsql set search_path = ''
+as $$
+declare
+  c_editable constant text[] := array['kind', 'content', 'happened_on', 'visibility'];
+begin
+  if tg_op = 'INSERT' then
+    if current_user = 'authenticated' then
+      new.author_id   := auth.uid();     -- 作者、时间、机构一律以服务器为准，不接受客户端传入
+      new.author_name := null;
+      new.created_at  := now();
+      new.agency_id   := private.my_agency_id();
+      new.suggest     := private.clean_suggest(new.suggest);
+      new.reply_to    := new.reply_to[1:50];
+      if new.agency_id is not null then
+        if new.kind not in ('feedback', 'note') then
+          raise exception '代理机构只能提交「专利中心意见」或「备注」';
+        end if;
+        new.visibility := 'shared';
+      end if;
+    elsif new.agency_id is null and new.author_id is not null then
+      new.agency_id := (select p.agency_id from public.profiles p where p.id = new.author_id);
+    end if;
+    if new.visibility is null then
+      new.visibility := private.default_visibility(new.patent_id, new.kind, new.agency_id);
+    end if;
+    return new;
+  end if;
+
+  if current_user <> 'authenticated' then return new; end if;
+  if (to_jsonb(new) - c_editable) is distinct from (to_jsonb(old) - c_editable) then
+    raise exception '不能修改记录的作者、时间或所属条目';
+  end if;
+  if (new.kind in ('stage', 'assign') or old.kind in ('stage', 'assign')) and new.kind <> old.kind then
+    raise exception '不能改成或改掉系统记录';
+  end if;
+  if old.agency_id is not null and (new.visibility <> 'shared' or new.kind not in ('feedback', 'note')) then
+    raise exception '代理机构的意见只能是「专利中心意见」或「备注」，且始终双方可见';
+  end if;
+  return new;
+end;
+$$;
+create trigger pt_guard before insert or update on public.events
+  for each row execute function private.guard_event();
+
+-- ---------- 文件 ----------
+create or replace function private.guard_file()
+returns trigger
+language plpgsql set search_path = ''
+as $$
+declare
+  c_editable constant text[] := array['note', 'visibility'];
+  v_state text;
+begin
+  if tg_op = 'INSERT' then
+    if current_user = 'authenticated' then
+      v_state := private.object_state(new.storage_path);
+      if v_state = 'missing' then raise exception '文件没有上传成功，请重试'; end if;
+      if v_state = 'other' then raise exception '不能登记别人上传的文件'; end if;
+      new.uploaded_by   := auth.uid();
+      new.uploader_name := null;
+      new.created_at    := clock_timestamp();   -- 同一条记录带多个附件时也能分出先后，保持选择的顺序
+      new.agency_id     := private.my_agency_id();
+      new.reply_to      := new.reply_to[1:50];
+      if new.agency_id is not null then new.visibility := 'shared'; end if;
+    elsif new.agency_id is null and new.uploaded_by is not null then
+      new.agency_id := (select p.agency_id from public.profiles p where p.id = new.uploaded_by);
+    end if;
+    if new.visibility is null then
+      new.visibility := private.default_visibility(new.patent_id, '', new.agency_id);
+    end if;
+    return new;
+  end if;
+
+  if current_user <> 'authenticated' then return new; end if;
+  if (to_jsonb(new) - c_editable) is distinct from (to_jsonb(old) - c_editable) then
+    raise exception '只能修改文件备注和可见范围';
+  end if;
+  if old.agency_id is not null and new.visibility <> 'shared' then
+    raise exception '代理机构上传的文件始终双方可见';
+  end if;
+  return new;
+end;
+$$;
+create trigger pt_guard before insert or update on public.files
+  for each row execute function private.guard_file();
+
+-- ---------- 已读标记：时间以服务器为准 ----------
+create or replace function private.guard_mark()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  if current_user = 'authenticated' then
+    new.seen_at := now();
+    new.lane := left(coalesce(new.lane, ''), 60);
+  end if;
+  return new;
+end;
+$$;
+create trigger pt_guard before insert or update on public.notice_marks
+  for each row execute function private.guard_mark();
+
+-- ---------- 新登录账号 → 成员记录 ----------
+-- 只有账号服务（注册 / 管理员建号）创建的账号带有名单编号，会直接启用；
+-- 其他途径冒出来的账号（比如控制台忘了关公开注册）一律先停用，等管理员在「管理 → 账号」里启用
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_rid  uuid;
+  r      public.roster%rowtype;
+  v_name text := coalesce(nullif(btrim(new.raw_user_meta_data ->> 'name'), ''), split_part(new.email, '@', 1));
+begin
+  begin
+    v_rid := nullif(new.raw_user_meta_data ->> 'roster_id', '')::uuid;
+  exception when invalid_text_representation then
+    v_rid := null;
+  end;
+
+  if v_rid is not null then
+    select * into r from public.roster where id = v_rid for update;
+    if r.id is null or r.user_id is not null then
+      raise exception '该名单记录已注册或不存在';
+    end if;
+    if r.locked then
+      raise exception '该名单记录已锁定，请管理员先解除锁定';
+    end if;
+    if r.agency_id is not null and coalesce(new.raw_user_meta_data ->> 'by_admin', '') <> 'true' then
+      raise exception '代理机构的账号只能由管理员开通';
+    end if;
+    insert into public.profiles (id, name, username, role, agency_id, show_on_board)
+    values (new.id, r.name, split_part(new.email, '@', 1), r.role, r.agency_id,
+            coalesce((select x.on_board from public.roles x where x.key = r.role), true) and r.agency_id is null)
+    on conflict (id) do nothing;
+    update public.roster set user_id = new.id where id = r.id;
+  else
+    insert into public.profiles (id, name, username, role, is_active)
+    values (new.id, v_name, split_part(new.email, '@', 1),
+            coalesce((select x.key from public.roles x where x.key = 'student'),
+                     (select x.key from public.roles x where not x.can_manage and not x.can_edit_all and x.key <> 'agency' order by x.sort_order limit 1)),
+            not exists (select 1 from public.profiles))   -- 全新项目的第一个账号直接启用
+    on conflict (id) do nothing;
+  end if;
+  return new;
+end;
+$$;
+revoke execute on function public.handle_new_user() from public, anon, authenticated;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- 先建账号、后跑脚本的情况：补建成员记录（已经有成员时，补进来的先停用）
+insert into public.profiles (id, name, username, is_active)
+select u.id, coalesce(nullif(u.raw_user_meta_data ->> 'name', ''), split_part(u.email, '@', 1)), split_part(u.email, '@', 1),
+       not exists (select 1 from public.profiles)
+from auth.users u
+where not exists (select 1 from public.profiles p where p.id = u.id)
+on conflict (id) do nothing;
+
+-- =====================================================================
+--  行级权限（RLS）
+-- =====================================================================
+revoke all on public.roles, public.agencies, public.profiles, public.roster, public.app_settings,
+              public.patents, public.events, public.files, public.notice_marks from anon, authenticated;
+-- 新版 Supabase 对新建的表不再默认授权，登录用户和账号服务（service_role）都要显式授予
+grant select, insert, update, delete on public.roles, public.agencies, public.profiles, public.roster, public.app_settings,
+              public.patents, public.events, public.files, public.notice_marks to authenticated, service_role;
+grant usage on schema public to authenticated, service_role;
 
 alter table public.roles        enable row level security;
+alter table public.agencies     enable row level security;
 alter table public.profiles     enable row level security;
 alter table public.roster       enable row level security;
 alter table public.app_settings enable row level security;
@@ -365,181 +899,457 @@ alter table public.events       enable row level security;
 alter table public.files        enable row level security;
 alter table public.notice_marks enable row level security;
 
--- roles：所有人可读（界面需要），管理者可改
-drop policy if exists roles_select on public.roles;
-create policy roles_select on public.roles for select to authenticated using (true);
-drop policy if exists roles_write on public.roles;
+-- 角色：课题组可读全部；代理只看得到自己那一种
+create policy roles_select on public.roles for select to authenticated
+  using ((select private.is_internal()) or (key = 'agency' and (select private.my_agency_id()) is not null));
 create policy roles_write on public.roles for all to authenticated
-  using (public.perm('manage')) with check (public.perm('manage'));
+  using ((select private.perm('manage'))) with check ((select private.perm('manage')));
 
--- profiles
-drop policy if exists profiles_select on public.profiles;
-create policy profiles_select on public.profiles for select to authenticated using (true);
-drop policy if exists profiles_update on public.profiles;
+create policy roles_keep_agency on public.roles as restrictive for delete to authenticated using (key <> 'agency');
+
+-- 合作机构：只有课题组能读（联系方式、内部备注都不能让机构自己看到；机构名通过 whoami 返回）
+create policy agencies_select on public.agencies for select to authenticated
+  using ((select private.is_internal()));
+create policy agencies_write on public.agencies for all to authenticated
+  using ((select private.perm('manage'))) with check ((select private.perm('manage')));
+
+-- 成员：课题组可读全部；代理只看得到同机构同事（合作条目的撰写人通过 partner_people 返回姓名）
+create policy profiles_select on public.profiles for select to authenticated
+  using ((select private.is_internal()) or agency_id = (select private.my_agency_id()));
 create policy profiles_update on public.profiles for update to authenticated
-  using (id = (select auth.uid()) or public.perm('manage'))
-  with check (id = (select auth.uid()) or public.perm('manage'));
+  using ((id = (select auth.uid()) and (select private.is_active_user())) or (select private.perm('manage')))
+  with check ((id = (select auth.uid()) and (select private.is_active_user())) or (select private.perm('manage')));
 
--- roster / app_settings：仅管理者
-drop policy if exists roster_manage on public.roster;
+-- 名单、站点设置：仅管理者
 create policy roster_manage on public.roster for all to authenticated
-  using (public.perm('manage')) with check (public.perm('manage'));
-drop policy if exists settings_manage on public.app_settings;
+  using ((select private.perm('manage'))) with check ((select private.perm('manage')));
 create policy settings_manage on public.app_settings for all to authenticated
-  using (public.perm('manage')) with check (public.perm('manage'));
+  using ((select private.perm('manage'))) with check ((select private.perm('manage')));
 
--- patents：所有人可看；撰写人本人（需「可撰写」）或「修改所有」可写
-drop policy if exists patents_select on public.patents;
-create policy patents_select on public.patents for select to authenticated using (true);
-drop policy if exists patents_insert on public.patents;
-create policy patents_insert on public.patents for insert to authenticated
-  with check (public.perm('edit_all') or (public.perm('own') and owner_id = (select auth.uid())));
-drop policy if exists patents_update on public.patents;
+-- 条目：代理机构不能直接读这张表（「说明」里常有课题、合作单位等内部信息），改用 partner_patents() 拿必要字段
+create policy patents_select on public.patents for select to authenticated using (
+  (select private.is_internal()) and (deleted_at is null or (select private.perm('edit_all'))));
+create policy patents_insert on public.patents for insert to authenticated with check (
+  (select private.perm('edit_all')) or ((select private.perm('own')) and owner_id = (select auth.uid())));
 create policy patents_update on public.patents for update to authenticated
-  using (public.can_write_patent(id))
-  with check (public.perm('edit_all') or (public.perm('own') and owner_id = (select auth.uid())));
-drop policy if exists patents_delete on public.patents;
-create policy patents_delete on public.patents for delete to authenticated
-  using (public.can_write_patent(id));
+  using (deleted_at is null and ((select private.perm('edit_all'))
+         or ((select private.perm('own')) and owner_id = (select auth.uid()))))
+  with check (deleted_at is null and ((select private.perm('edit_all'))
+         or ((select private.perm('own')) and owner_id = (select auth.uid()))));
+-- 彻底删除只能针对回收站里的条目，且只有「可修改所有」的人可以
+create policy patents_purge on public.patents for delete to authenticated
+  using (deleted_at is not null and (select private.perm('edit_all')));
 
--- events：能写该条目的人可加任意记录；「可审核」的人可给任何条目加 意见 / 批注 / 备注
---         修改 / 删除：自己加的（且仍有相应权限），或「修改所有」
-drop policy if exists events_select on public.events;
-create policy events_select on public.events for select to authenticated using (true);
-drop policy if exists events_insert on public.events;
-create policy events_insert on public.events for insert to authenticated
-  with check (author_id = (select auth.uid()) and (
-    public.can_write_patent(patent_id)
-    or (public.perm('comment') and kind in ('feedback', 'advisor', 'note'))));
-drop policy if exists events_update on public.events;
+-- 进展记录：先得看得到条目；代理只能看共享的，且看不到其他机构写的
+create policy events_select on public.events for select to authenticated using (
+  ((select private.is_internal()) and patent_id in (select p.id from public.patents p))
+  or (visibility = 'shared' and (agency_id is null or agency_id = (select private.my_agency_id()))
+      and patent_id in (select private.my_agency_patents())));
+create policy events_insert on public.events for insert to authenticated with check (
+  author_id = (select auth.uid()) and kind not in ('stage', 'assign')
+  and (private.can_write_patent(patent_id)
+       or (private.can_comment_patent(patent_id) and kind in ('feedback', 'advisor', 'note')))
+  and ((select private.is_internal())
+       or (kind in ('feedback', 'note') and visibility = 'shared' and agency_id = (select private.my_agency_id()))));
 create policy events_update on public.events for update to authenticated
-  using (public.perm('edit_all') or (author_id = (select auth.uid())
-    and (public.can_write_patent(patent_id) or public.perm('comment'))))
-  with check (public.perm('edit_all') or (author_id = (select auth.uid())
-    and (public.can_write_patent(patent_id) or (public.perm('comment') and kind in ('feedback', 'advisor', 'note')))));
-drop policy if exists events_delete on public.events;
-create policy events_delete on public.events for delete to authenticated
-  using (public.perm('edit_all') or (author_id = (select auth.uid())
-    and (public.can_write_patent(patent_id) or public.perm('comment'))));
+  using (kind not in ('stage', 'assign') and ((select private.perm('edit_all')) or (author_id = (select auth.uid())
+         and (private.can_write_patent(patent_id) or private.can_comment_patent(patent_id)))))
+  with check (kind not in ('stage', 'assign') and ((select private.perm('edit_all')) or (author_id = (select auth.uid())
+         and (private.can_write_patent(patent_id)
+              or (private.can_comment_patent(patent_id) and kind in ('feedback', 'advisor', 'note'))))));
+create policy events_delete on public.events for delete to authenticated using (
+  (select private.perm('edit_all')) or (kind not in ('stage', 'assign') and author_id = (select auth.uid())
+    and (private.can_write_patent(patent_id) or private.can_comment_patent(patent_id))));
 
--- files：同上（「可审核」的人可上传批注文件；允许本人修改文件备注）
-drop policy if exists files_select on public.files;
-create policy files_select on public.files for select to authenticated using (true);
-drop policy if exists files_insert on public.files;
-create policy files_insert on public.files for insert to authenticated
-  with check (uploaded_by = (select auth.uid()) and (public.can_write_patent(patent_id) or public.perm('comment')));
-drop policy if exists files_update on public.files;
+-- 文件：规则同上
+create policy files_select on public.files for select to authenticated using (
+  ((select private.is_internal()) and patent_id in (select p.id from public.patents p))
+  or (visibility = 'shared' and (agency_id is null or agency_id = (select private.my_agency_id()))
+      and patent_id in (select private.my_agency_patents())));
+create policy files_insert on public.files for insert to authenticated with check (
+  uploaded_by = (select auth.uid())
+  and (private.can_write_patent(patent_id) or private.can_comment_patent(patent_id))
+  and ((select private.is_internal()) or (visibility = 'shared' and agency_id = (select private.my_agency_id()))));
 create policy files_update on public.files for update to authenticated
-  using (public.perm('edit_all') or (uploaded_by = (select auth.uid())
-    and (public.can_write_patent(patent_id) or public.perm('comment'))))
-  with check (public.perm('edit_all') or (uploaded_by = (select auth.uid())
-    and (public.can_write_patent(patent_id) or public.perm('comment'))));
-drop policy if exists files_delete on public.files;
-create policy files_delete on public.files for delete to authenticated
-  using (public.perm('edit_all') or (uploaded_by = (select auth.uid())
-    and (public.can_write_patent(patent_id) or public.perm('comment'))));
+  using ((select private.perm('edit_all')) or (uploaded_by = (select auth.uid())
+         and (private.can_write_patent(patent_id) or private.can_comment_patent(patent_id))))
+  with check ((select private.perm('edit_all')) or (uploaded_by = (select auth.uid())
+         and (private.can_write_patent(patent_id) or private.can_comment_patent(patent_id))));
+create policy files_delete on public.files for delete to authenticated using (
+  (select private.perm('edit_all')) or (uploaded_by = (select auth.uid())
+    and (private.can_write_patent(patent_id) or private.can_comment_patent(patent_id))));
 
--- notice_marks：所有人可读（用来显示撰写人是否已读 / 已回复），每人只能写自己的
-drop policy if exists notice_marks_own on public.notice_marks;
-drop policy if exists notice_marks_read on public.notice_marks;
-create policy notice_marks_read on public.notice_marks for select to authenticated using (true);
-drop policy if exists notice_marks_insert on public.notice_marks;
-create policy notice_marks_insert on public.notice_marks for insert to authenticated
-  with check (user_id = (select auth.uid()));
-drop policy if exists notice_marks_update on public.notice_marks;
-create policy notice_marks_update on public.notice_marks for update to authenticated
-  using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
-drop policy if exists notice_marks_delete on public.notice_marks;
-create policy notice_marks_delete on public.notice_marks for delete to authenticated
-  using (user_id = (select auth.uid()));
+-- 已读标记：课题组可读全部；代理只能读自己、同事、以及撰写人针对本机构的（用来显示「已读 / 已回复」）
+create policy marks_select on public.notice_marks for select to authenticated using (
+  ((select private.is_internal()) and patent_id in (select p.id from public.patents p))
+  or (patent_id in (select private.my_agency_patents())
+      and (user_id in (select c.id from public.profiles c)
+           or (lane in ('', 'a:' || (select private.my_agency_id())::text) and user_id = private.owner_of(patent_id)))));
+create policy marks_insert on public.notice_marks for insert to authenticated
+  with check (user_id = (select auth.uid()) and private.can_read_patent(patent_id));
+create policy marks_update on public.notice_marks for update to authenticated
+  using (user_id = (select auth.uid()))
+  with check (user_id = (select auth.uid()) and private.can_read_patent(patent_id));
+create policy marks_delete on public.notice_marks for delete to authenticated
+  using (user_id = (select auth.uid()) and (select private.is_active_user()));
 
--- 把若干条目标记为「已查看」（用服务器时间，避免各人电脑时钟不准）
-create or replace function public.mark_seen(pids uuid[])
-returns void
-language sql security invoker set search_path = public
-as $$
-  insert into public.notice_marks (user_id, patent_id, seen_at)
-  select auth.uid(), pid, now() from unnest(pids) as pid
-  on conflict (user_id, patent_id) do update set seen_at = excluded.seen_at;
-$$;
-revoke execute on function public.mark_seen(uuid[]) from public, anon;
-grant execute on function public.mark_seen(uuid[]) to authenticated;
-
--- ---------- 9. 文件存储桶（私有，登录后生成 10 分钟临时链接下载 / 预览） ----------
+-- ---------- 文件存储桶（私有；下载 / 预览用 10 分钟有效的临时链接） ----------
 insert into storage.buckets (id, name, public, file_size_limit)
 values ('patent-files', 'patent-files', false, 52428800)   -- 单文件 50 MB（免费版上限）
 on conflict (id) do nothing;
 
-drop policy if exists "team read patent files" on storage.objects;
-create policy "team read patent files" on storage.objects for select to authenticated
-  using (bucket_id = 'patent-files');
-drop policy if exists "team upload patent files" on storage.objects;
-drop policy if exists "writer upload patent files" on storage.objects;
-create policy "writer upload patent files" on storage.objects for insert to authenticated
-  with check (bucket_id = 'patent-files' and (public.can_write_patent_path(name) or public.perm('comment')));
-drop policy if exists "owner delete patent files" on storage.objects;
-drop policy if exists "writer delete patent files" on storage.objects;
-create policy "writer delete patent files" on storage.objects for delete to authenticated
-  using (bucket_id = 'patent-files' and (
-    public.perm('edit_all')
-    or owner_id = (select auth.uid())::text
-    or (public.can_write_patent_path(name)
-        and not exists (select 1 from public.files f
-                        where f.storage_path = name
-                          and f.uploaded_by is distinct from (select auth.uid())))
-  ));
+-- 从存储路径「条目id/文件名」取出条目 id，格式不对返回空
+create or replace function private.storage_pid(objname text)
+returns uuid
+language sql immutable set search_path = ''
+as $$
+  select case when objname ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}/[^/]+$'
+    then split_part(objname, '/', 1)::uuid end;
+$$;
 
--- ---------- 10b. 管理员重置密码后强制踢出旧会话（仅 service_role 可调） ----------
+-- 能不能读存储里的某个文件，完全由 files 表里对应的那条记录决定
+create or replace function private.storage_can_read(objname text, obj_owner text, obj_created timestamptz)
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select private.is_active_user() and (
+    private.perm('edit_all')
+    or exists (
+      select 1 from public.files f where f.storage_path = objname and private.can_read_patent(f.patent_id)
+        and (private.is_internal()
+             or (f.visibility = 'shared' and (f.agency_id is null or f.agency_id = private.my_agency_id()))))
+    -- 刚传上去、还没登记成功的文件，允许上传者本人清理
+    or (obj_owner = auth.uid()::text and obj_created > now() - interval '1 hour'
+        and not exists (select 1 from public.files f where f.storage_path = objname)));
+$$;
+
+create or replace function private.storage_can_upload(objname text)
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select private.can_write_patent(private.storage_pid(objname)) or private.can_comment_patent(private.storage_pid(objname));
+$$;
+
+create or replace function private.storage_can_delete(objname text, obj_owner text)
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select private.is_active_user() and (
+    private.perm('edit_all')
+    or exists (select 1 from public.files f where f.storage_path = objname and f.uploaded_by = auth.uid()
+               and (private.can_write_patent(f.patent_id) or private.can_comment_patent(f.patent_id)))
+    or (obj_owner = auth.uid()::text and not exists (select 1 from public.files f where f.storage_path = objname)));
+$$;
+
+create policy "pt read patent-files" on storage.objects for select to authenticated
+  using (bucket_id = 'patent-files' and private.storage_can_read(name, owner_id, created_at));
+create policy "pt upload patent-files" on storage.objects for insert to authenticated
+  with check (bucket_id = 'patent-files' and private.storage_can_upload(name));
+create policy "pt delete patent-files" on storage.objects for delete to authenticated
+  using (bucket_id = 'patent-files' and private.storage_can_delete(name, owner_id));
+
+-- =====================================================================
+--  网页调用的函数
+-- =====================================================================
+
+-- 我是谁：账号状态、所属机构、数据库版本（停用的账号也能调用，用来给出明确提示）
+create or replace function public.whoami()
+returns jsonb
+language sql stable security definer set search_path = ''
+as $$
+  select jsonb_build_object(
+    'version', 3, 'exists', p.id is not null, 'session', private.session_alive(),
+    'is_active', coalesce(p.is_active and coalesce(a.is_active, true), false),
+    'can_manage', private.perm('manage'),
+    'agency_id', p.agency_id, 'agency_name', a.name)
+  from (select auth.uid() as uid) me
+  left join public.profiles p on p.id = me.uid
+  left join public.agencies a on a.id = p.agency_id;
+$$;
+
+-- 代理机构用：开放给本机构的条目，只返回需要的字段（不含「说明」、创建人等内部信息）
+create or replace function public.partner_patents()
+returns table (id uuid, title text, kind text, owner_id uuid, progress integer, stage text, due_date date,
+               application_no text, agency_id uuid, agency_visible boolean, created_at timestamptz, updated_at timestamptz)
+language sql stable security definer set search_path = ''
+as $$
+  select p.id, p.title, p.kind, p.owner_id, p.progress, p.stage, p.due_date,
+         p.application_no, p.agency_id, p.agency_visible, p.created_at, p.updated_at
+  from public.patents p where p.id in (select private.my_agency_patents())
+  order by p.created_at, p.id;
+$$;
+
+-- 代理机构用：合作条目的撰写人、共享记录 / 文件的作者。只给姓名，不给用户名和角色
+create or replace function public.partner_people()
+returns table (id uuid, name text)
+language sql stable security definer set search_path = ''
+as $$
+  with mine as (select t.id, t.owner_id from public.patents t where t.id in (select private.my_agency_patents()))
+  select p.id, p.name from public.profiles p
+  where p.agency_id is null and p.id in (
+    select owner_id from mine
+    union select e.author_id from public.events e join mine on mine.id = e.patent_id where e.visibility = 'shared'
+    union select f.uploaded_by from public.files f join mine on mine.id = f.patent_id where f.visibility = 'shared');
+$$;
+
+-- 标为已读（lane 为空 = 整篇）
+create or replace function public.mark_seen(pids uuid[], p_lane text default '')
+returns void
+language sql security invoker set search_path = ''
+as $$
+  insert into public.notice_marks (user_id, patent_id, lane, seen_at)
+  select auth.uid(), x.pid, coalesce(p_lane, ''), now() from unnest(pids) as x(pid)
+  on conflict (user_id, patent_id, lane) do update set seen_at = excluded.seen_at;
+$$;
+
+-- 添加记录，可同时带附件：记录和附件要么一起成功，要么都不写入（文件实体需先传到存储）
+create or replace function public.add_record(
+  p_patent uuid, p_kind text, p_content text default '', p_happened_on date default null,
+  p_visibility text default null, p_reply_to uuid[] default null, p_suggest jsonb default null, p_files jsonb default null)
+returns jsonb
+language plpgsql security invoker set search_path = ''
+as $$
+declare
+  e public.events%rowtype;
+  f jsonb;
+begin
+  insert into public.events (patent_id, kind, content, happened_on, visibility, reply_to, suggest)
+  values (p_patent, p_kind, coalesce(p_content, ''), coalesce(p_happened_on, (now() at time zone 'Asia/Shanghai')::date),
+          p_visibility, p_reply_to, p_suggest)
+  returning * into e;
+  for f in select value from jsonb_array_elements(coalesce(p_files, '[]'::jsonb)) loop
+    insert into public.files (patent_id, name, storage_path, size, mime, note, visibility, event_id, reply_to)
+    values (p_patent, f ->> 'name', f ->> 'storage_path', coalesce((f ->> 'size')::bigint, 0),
+            coalesce(f ->> 'mime', ''), coalesce(f ->> 'note', ''), e.visibility, e.id, e.reply_to);
+  end loop;
+  return to_jsonb(e);
+end;
+$$;
+
+-- 删除条目 = 移入回收站（撰写人本人或「可修改所有」）；别人留下的审核意见不会因此消失
+create or replace function public.trash_patent(pid uuid)
+returns void
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if not private.can_write_patent(pid) then raise exception '没有权限删除该条目'; end if;
+  update public.patents set deleted_at = now(), deleted_by = auth.uid() where id = pid;
+end;
+$$;
+
+create or replace function public.restore_patent(pid uuid)
+returns void
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if not private.perm('edit_all') then raise exception '只有管理员可以恢复条目'; end if;
+  update public.patents set deleted_at = null, deleted_by = null where id = pid;
+end;
+$$;
+
+-- 分配 / 更换 / 收回合作机构（可一次处理多篇）
+--   p_visible      是否立即对机构开放
+--   p_share_files  要共享的文件清单，课题组其余文件设为「仅内部」；传空值 = 保持现状
+--   p_share_events true = 共享已有的「提交 / 修改 / 专利中心意见」记录；false = 课题组的记录都设为仅内部；空值 = 保持现状
+create or replace function public.assign_agency(
+  pids uuid[], p_agency uuid, p_visible boolean default true,
+  p_share_files uuid[] default null, p_share_events boolean default null)
+returns integer
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  n integer;
+begin
+  if not (private.perm('manage') or private.perm('edit_all')) then raise exception '只有管理员可以分配合作机构'; end if;
+  if p_agency is not null and not exists (select 1 from public.agencies a where a.id = p_agency and a.is_active) then
+    raise exception '合作机构不存在或已停用';
+  end if;
+  update public.patents set agency_id = p_agency, agency_visible = coalesce(p_visible, true)
+  where id = any (pids) and deleted_at is null;
+  get diagnostics n = row_count;
+  if p_agency is not null and p_share_files is not null then
+    update public.files set visibility = case when id = any (p_share_files) then 'shared' else 'internal' end
+    where patent_id = any (pids) and agency_id is null;
+  end if;
+  if p_agency is not null and p_share_events is not null then
+    update public.events set visibility =
+      case when p_share_events and kind in ('submit', 'revise', 'feedback') then 'shared' else 'internal' end
+    where patent_id = any (pids) and agency_id is null and kind not in ('stage', 'assign');
+  end if;
+  return n;
+end;
+$$;
+
+-- 账号归属：归到某家机构（p_agency 非空），或转回课题组（p_agency 为空，需给出新角色）
+create or replace function public.set_account_agency(target uuid, p_agency uuid, p_role text default null)
+returns void
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_old uuid;
+begin
+  if not private.perm('manage') then raise exception '只有管理员可以修改账号归属'; end if;
+  if target = auth.uid() then raise exception '不能修改自己的归属'; end if;
+  select agency_id into v_old from public.profiles where id = target;
+  if not found then raise exception '账号不存在'; end if;
+
+  if p_agency is not null then
+    if not exists (select 1 from public.agencies a where a.id = p_agency and a.is_active) then
+      raise exception '合作机构不存在或已停用';
+    end if;
+    if exists (select 1 from public.patents where owner_id = target) then
+      raise exception '该账号名下还有条目（含回收站），请先转交给课题组成员';
+    end if;
+    update public.profiles set role = 'agency', agency_id = p_agency, show_on_board = false where id = target;
+    update public.roster set role = 'agency', agency_id = p_agency where user_id = target;
+    -- 以前以「老师」身份留下的意见和文件，改记到机构名下（在其他机构时留下的不动）
+    update public.events set agency_id = p_agency, visibility = 'shared',
+      kind = case when kind in ('feedback', 'note') then kind else 'feedback' end
+    where author_id = target and agency_id is null and kind not in ('stage', 'assign');
+    update public.files set agency_id = p_agency, visibility = 'shared'
+    where uploaded_by = target and agency_id is null;
+  else
+    if p_role is null or p_role = 'agency' or not exists (select 1 from public.roles where key = p_role) then
+      raise exception '请选择转回课题组后的角色';
+    end if;
+    update public.profiles set role = p_role, agency_id = null where id = target;
+    update public.roster set role = p_role, agency_id = null where user_id = target;
+    -- 归错机构时可以撤回：TA 的内容重新变成课题组内部
+    if v_old is not null then
+      update public.events set agency_id = null, visibility = 'internal' where author_id = target and agency_id = v_old;
+      update public.files set agency_id = null, visibility = 'internal' where uploaded_by = target and agency_id = v_old;
+    end if;
+  end if;
+end;
+$$;
+
+-- 停用 / 启用账号。本人只能停用自己；管理员可以停用、启用任何人。数据全部保留
+create or replace function public.set_account_active(target uuid, active boolean)
+returns void
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if not private.is_active_user() then raise exception '未登录或账号已停用'; end if;
+  if not private.perm('manage') and not (target = auth.uid() and not active) then
+    raise exception '只有管理员可以停用或启用他人的账号';
+  end if;
+  update public.profiles set is_active = active where id = target;
+  if not found then raise exception '账号不存在'; end if;
+  if not active then
+    begin
+      delete from auth.sessions where user_id = target;
+    exception when insufficient_privilege or undefined_table then null;   -- 踢不掉会话也没关系，停用状态已经挡住一切读写
+    end;
+  end if;
+end;
+$$;
+
+-- 删除登录账号（仅管理员）。名下有条目时必须指定转交给谁；名单记录会锁定，防止对方自己重新注册
+create or replace function public.remove_account(target uuid, transfer_to uuid default null)
+returns void
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if not private.perm('manage') then raise exception '只有管理员可以删除账号'; end if;
+  if target = auth.uid() then raise exception '不能删除自己的账号，请让其他管理员操作'; end if;
+  if not exists (select 1 from public.profiles where id = target) then raise exception '账号不存在'; end if;
+  if exists (select 1 from public.patents where owner_id = target) then
+    if transfer_to is null or transfer_to = target or not private.is_valid_owner(transfer_to) then
+      raise exception '该账号名下还有条目，请选择一位在用的课题组成员接手';
+    end if;
+    update public.patents set owner_id = transfer_to where owner_id = target;
+  end if;
+  update public.roster set locked = true where user_id = target;
+  delete from auth.users where id = target;   -- 成员记录随之删除，TA 留下的记录和文件保留
+end;
+$$;
+
+-- 存储用量，以及没有登记的残留文件（上传中断、旧版本删除不彻底留下的）
+create or replace function public.storage_usage()
+returns jsonb
+language sql stable security definer set search_path = ''
+as $$
+  select case when private.perm('edit_all') then (
+    select jsonb_build_object(
+      'files', count(*), 'bytes', coalesce(sum((o.metadata ->> 'size')::bigint), 0),
+      'orphans', coalesce(jsonb_agg(jsonb_build_object('name', o.name, 'size', coalesce((o.metadata ->> 'size')::bigint, 0)))
+                 filter (where f.id is null and o.created_at < now() - interval '1 hour'), '[]'::jsonb))
+    from storage.objects o left join public.files f on f.storage_path = o.name
+    where o.bucket_id = 'patent-files') end;
+$$;
+
+-- ---------- 仅账号服务（Edge Function，service_role）可调用 ----------
 create or replace function public.revoke_user_sessions(target uuid)
 returns void
-language plpgsql security definer set search_path = public, auth
+language plpgsql security definer set search_path = ''
 as $$
 begin
   delete from auth.sessions where user_id = target;
 end;
 $$;
-revoke execute on function public.revoke_user_sessions(uuid) from public, anon, authenticated;
-grant execute on function public.revoke_user_sessions(uuid) to service_role;
 
--- ---------- 10. 删除成员（本人或管理者；名下条目可转交他人或一并删除） ----------
-create or replace function public.delete_member(target uuid, transfer_to uuid default null)
-returns void
-language plpgsql security definer set search_path = public, auth
+-- 登录时输入的姓名 / 别名 / 显示名 → 用户名；用户名完全相同的优先，匹配不到或匹配到多人时返回空
+create or replace function public.resolve_login(p_login text)
+returns text
+language sql stable security definer set search_path = ''
 as $$
+  with k as (select lower(btrim(p_login)) as v), m as (
+    select r.user_id as id from public.roster r, k
+    where r.user_id is not null
+      and (lower(btrim(r.name)) = k.v or exists (select 1 from unnest(r.aliases) a where lower(btrim(a)) = k.v))
+    union
+    select p.id from public.profiles p, k where lower(btrim(p.name)) = k.v)
+  select coalesce(
+    (select p.username from public.profiles p, k where p.username = k.v limit 1),
+    (select p.username from public.profiles p where (select count(*) from m) = 1 and p.id = (select id from m)));
+$$;
+
+-- 防爆破计数：同一个 bucket 在 p_window 秒内超过 p_max 次返回 false
+create table if not exists private.rate_hits (bucket text not null, at timestamptz not null default now());
+create index if not exists rate_hits_idx on private.rate_hits (bucket, at);
+alter table private.rate_hits enable row level security;   -- 没有任何策略 = 只有下面的函数能碰
+create or replace function public.hit_rate_limit(p_bucket text, p_max integer, p_window integer)
+returns boolean
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  n integer;
 begin
-  if auth.uid() is null then
-    raise exception '未登录';
-  end if;
-  if target <> auth.uid() and not public.perm('manage') then
-    raise exception '只能删除自己，或由管理员删除他人';
-  end if;
-  if not exists (select 1 from public.profiles where id = target) then
-    raise exception '成员不存在';
-  end if;
-  if exists (select 1 from public.profiles p join public.roles r on r.key = p.role where p.id = target and r.can_manage)
-     and not exists (select 1 from public.profiles p join public.roles r on r.key = p.role
-                     where p.id <> target and r.can_manage) then
-    raise exception '这是最后一位管理员，请先指定其他管理员';
-  end if;
-
-  if transfer_to is not null then
-    if transfer_to = target or not exists (select 1 from public.profiles where id = transfer_to) then
-      raise exception '转交对象无效';
-    end if;
-    update public.patents set owner_id = transfer_to where owner_id = target;
-  else
-    delete from public.patents where owner_id = target;   -- 进展记录、文件记录随之级联删除
-  end if;
-
-  delete from auth.users where id = target;                -- profiles 随之级联删除，名单记录变回「未注册」
+  perform pg_advisory_xact_lock(hashtext(p_bucket));
+  delete from private.rate_hits where at < now() - interval '1 day';
+  select count(*) into n from private.rate_hits where bucket = p_bucket and at > now() - make_interval(secs => p_window);
+  if n >= p_max then return false; end if;
+  insert into private.rate_hits (bucket) values (p_bucket);
+  return true;
 end;
 $$;
 
-revoke execute on function public.delete_member(uuid, uuid) from public, anon;
-grant execute on function public.delete_member(uuid, uuid) to authenticated;
+-- ---------- 函数授权 ----------
+revoke execute on all functions in schema private from public, anon;
+grant  execute on all functions in schema private to authenticated, service_role;
+
+revoke execute on function
+  public.whoami(), public.partner_patents(), public.partner_people(), public.mark_seen(uuid[], text),
+  public.add_record(uuid, text, text, date, text, uuid[], jsonb, jsonb), public.trash_patent(uuid), public.restore_patent(uuid),
+  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean), public.set_account_agency(uuid, uuid, text),
+  public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage(),
+  public.revoke_user_sessions(uuid), public.resolve_login(text), public.hit_rate_limit(text, integer, integer)
+from public, anon, authenticated;
+grant execute on function
+  public.whoami(), public.partner_patents(), public.partner_people(), public.mark_seen(uuid[], text),
+  public.add_record(uuid, text, text, date, text, uuid[], jsonb, jsonb), public.trash_patent(uuid), public.restore_patent(uuid),
+  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean), public.set_account_agency(uuid, uuid, text),
+  public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage()
+to authenticated;
+grant execute on function
+  public.revoke_user_sessions(uuid), public.resolve_login(text), public.hit_rate_limit(text, integer, integer)
+to service_role;
+
+-- 让接口立刻识别新的表和函数
+notify pgrst, 'reload schema';
 
 -- =====================================================================
 --  常用管理语句（按需单独执行）
 -- =====================================================================
 -- 把某人设为管理员：
---   update public.profiles set role = 'admin' where username = 'zhangsan';
+--   update public.profiles set role = 'admin', is_active = true where username = 'zhangsan';

@@ -2,10 +2,19 @@
 //   .docx：浏览器内解压并渲染正文、标题、表格、图片（公式显示为文本）
 //   .doc ：解析 Word 97-2003 二进制格式，显示文字内容（表格尽量还原，不含图片与格式）
 //   .zip ：列出压缩包内文件，点击即可预览其中的文档（支持 Windows 下 GBK 编码的中文文件名）
+// 文件可能来自外部机构，解析前先核对长度、解压时限制总量，畸形文件或压缩炸弹只会提示无法预览，不会卡死页面
 
 const IMG = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'];
 const TEXT = ['txt', 'md', 'csv', 'json', 'log', 'xml', 'yaml', 'yml', 'tex', 'py', 'js', 'c', 'cpp', 'h', 'java', 'm', 'ini'];
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml', pdf: 'application/pdf' };
+
+const MB = 1024 * 1024;
+const MAX_UNZIP = 40 * MB;        // 单个文件解压后的上限
+const MAX_UNZIP_TOTAL = 80 * MB;  // 一个 docx 内所有部件解压后的总上限
+const MAX_ENTRIES = 300;          // 压缩包列表最多显示多少个文件
+const MAX_DEPTH = 3;              // 压缩包套压缩包最多几层
+const MAX_BLOCKS = 12000;         // 一篇文档最多渲染多少段 / 行
+const MAX_CHARS = 1500000;        // .doc 正文最多取多少字
 
 export const extOf = (name = '') => (/\.([^./\\]+)$/.exec(name)?.[1] || '').toLowerCase();
 
@@ -19,6 +28,11 @@ export function previewKind(name) {
   if (TEXT.includes(e)) return 'text';
   return null;
 }
+
+// 能不能在新标签页打开：只有 PDF 和位图。SVG 可以带脚本，单独打开时会执行，所以只在页面里当图片显示
+export const opensInTab = (name) => ['pdf', 'image'].includes(previewKind(name)) && extOf(name) !== 'svg';
+// 类型以扩展名为准，不信任上传时声明的类型（否则可以把网页伪装成图片）
+export const safeBlob = (name, blob) => new Blob([blob], { type: MIME[extOf(name)] || 'application/octet-stream' });
 
 // 文件类型标签（文件列表、压缩包列表用）
 export function typeLabel(name) {
@@ -99,9 +113,7 @@ async function previewOf(name, key, getBlob, opts = {}) {
 }
 
 async function prepare(kind, name, blob, makeUrl) {
-  if (kind === 'image' || kind === 'pdf') {
-    return { kind, url: makeUrl(new Blob([blob], { type: MIME[extOf(name)] || blob.type })) };
-  }
+  if (kind === 'image' || kind === 'pdf') return { kind, url: await mediaUrl(name, blob, makeUrl) };
   if (kind === 'text') return { kind, text: decodeText(new Uint8Array(await blob.arrayBuffer())) };
   const buf = await blob.arrayBuffer();
   const head = new Uint8Array(buf, 0, Math.min(8, buf.byteLength));
@@ -109,6 +121,18 @@ async function prepare(kind, name, blob, makeUrl) {
   if (kind === 'zip') return { kind, zip: readZip(buf) };
   if (kind === 'docx' || isZip) return { kind: 'docx', node: await renderDocx(buf, makeUrl) };   // 改了扩展名的 docx 也能看
   return { kind: 'doc', node: renderDoc(buf) };
+}
+
+// SVG 用 data: 地址：万一被「在新标签页中打开图片」，也是在隔离环境里，碰不到本站的登录信息
+async function mediaUrl(name, blob, makeUrl) {
+  if (extOf(name) !== 'svg') return makeUrl(safeBlob(name, blob));
+  if (blob.size > 5 * MB) throw new Error('SVG 图片过大，请下载后查看');
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => reject(new Error('图片读取失败'));
+    fr.readAsDataURL(safeBlob(name, blob));
+  });
 }
 
 function view(data, name, key, opts = {}) {
@@ -178,12 +202,27 @@ function decodeText(u8) {
 }
 
 // ---------------- zip ----------------
-async function inflateRaw(u8) {
-  const stream = new Blob([u8]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+// 边解压边计数，超过上限立即停止（文件头里声明的大小可以造假，不能只看它）
+async function inflateRaw(u8, limit) {
+  const reader = new Blob([u8]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+  const parts = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.length;
+    if (n > limit) { reader.cancel().catch(() => {}); throw new Error(`解压后超过 ${Math.round(limit / MB)} MB，请下载后查看`); }
+    parts.push(value);
+  }
+  const out = new Uint8Array(n);
+  let p = 0;
+  for (const x of parts) { out.set(x, p); p += x.length; }
+  return out;
 }
 
-function readZip(buf) {
+// budget：这个压缩包总共允许解压多少字节
+function readZip(buf, budget = Infinity) {
+  let left = budget;
   const u8 = new Uint8Array(buf);
   const dv = new DataView(buf);
   let eocd = -1;
@@ -223,24 +262,31 @@ function readZip(buf) {
       if (!e) return null;
       if (e.flags & 1) throw new Error('压缩包已加密，无法预览');
       if (e.csize === 0xffffffff || e.off === 0xffffffff) throw new Error('文件过大（zip64），请下载后查看');
-      if (e.off + 30 > u8.length) throw new Error('压缩包文件头损坏，请下载后查看');
+      if (e.off + 30 > u8.length || dv.getUint32(e.off, true) !== 0x04034b50) throw new Error('压缩包文件头损坏，请下载后查看');
       const start = e.off + 30 + dv.getUint16(e.off + 26, true) + dv.getUint16(e.off + 28, true);
       if (start + e.csize > u8.length) throw new Error('压缩包数据不完整，请下载后查看');
       const data = u8.subarray(start, start + e.csize);
-      if (e.method === 0) return data;
-      if (e.method === 8) return inflateRaw(data);
-      throw new Error('不支持的压缩方式，请下载后查看');
+      const limit = Math.min(MAX_UNZIP, left);
+      if (e.usize > limit || (e.method === 0 && e.csize > limit)) throw new Error(`解压后超过 ${Math.round(limit / MB)} MB，请下载后查看`);
+      if (e.method !== 0 && e.method !== 8) throw new Error('不支持的压缩方式，请下载后查看');
+      const out = e.method === 0 ? data : await inflateRaw(data, limit);
+      left -= out.length;
+      return out;
     },
   };
 }
 
 function zipView(zip, key, opts = {}) {
-  const files = zip.entries.filter((e) => !e.dir && !/(^|\/)(__MACOSX\/|\.|~\$)/.test(e.name));
-  if (!files.length) return msg('压缩包是空的');
+  const depth = (opts.depth || 0) + 1;
+  if (depth > MAX_DEPTH) return msg('压缩包嵌套层数太多，请下载后查看');
+  const all = zip.entries.filter((e) => !e.dir && !/(^|\/)(__MACOSX\/|\.|~\$)/.test(e.name));
+  if (!all.length) return msg('压缩包是空的');
+  const files = all.slice(0, MAX_ENTRIES);
+  const inner = { ...opts, depth };
   const box = el('div', 'pv-zip');
   const list = el('div', 'pv-zip-list');
   const pane = el('div', 'pv-zip-pane');
-  list.appendChild(el('div', 'pv-zip-head', `压缩包内 ${files.length} 个文件`));
+  list.appendChild(el('div', 'pv-zip-head', `压缩包内 ${all.length} 个文件${all.length > files.length ? `，仅列出前 ${files.length} 个` : ''}`));
   const rows = [];
   const pick = async (e, row) => {
     rows.forEach((r) => r.classList.toggle('on', r === row));
@@ -249,7 +295,7 @@ function zipView(zip, key, opts = {}) {
     if (!subKind) { pane.replaceChildren(msg('该格式暂不支持在线预览', e.name)); return; }
     pane.replaceChildren(msg('加载预览…'));
     try {
-      const node = await previewOf(e.name, `${key}::${e.name}`, async () => new Blob([await zip.get(e.name)]), opts);
+      const node = await previewOf(e.name, `${key}::${e.name}`, async () => new Blob([await zip.get(e.name)]), inner);
       if (row.classList.contains('on')) pane.replaceChildren(node);
     } catch (err) {
       if (row.classList.contains('on')) pane.replaceChildren(msg('无法预览：' + (err.message || err)));
@@ -259,7 +305,7 @@ function zipView(zip, key, opts = {}) {
     dlBtn.disabled = true;
     try {
       const bytes = await zip.get(e.name);
-      const u = URL.createObjectURL(new Blob([bytes], { type: MIME[extOf(e.name)] || 'application/octet-stream' }));
+      const u = URL.createObjectURL(safeBlob(e.name, bytes));
       const a = document.createElement('a');
       a.href = u;
       a.download = e.name.split('/').pop() || 'file';
@@ -300,11 +346,12 @@ function zipView(zip, key, opts = {}) {
   }
   box.append(list, pane);
   // 默认打开第一份文档（优先 Word / PDF）
-  const order = ['docx', 'doc', 'pdf', 'image', 'text', 'zip'];
+  // 里层的压缩包不自动展开，免得一层套一层停不下来
+  const order = ['docx', 'doc', 'pdf', 'image', 'text'];
   let first = -1;
   for (const k of order) { first = files.findIndex((e) => previewKind(e.name) === k); if (first >= 0) break; }
   if (first >= 0) pick(files[first], rows[first]);
-  else pane.replaceChildren(msg('压缩包里没有可预览的文件', '可点击右侧 ↓ 单独提取下载'));
+  else pane.replaceChildren(msg(files.some((e) => previewKind(e.name) === 'zip') ? '点击上面的压缩包继续查看' : '压缩包里没有可预览的文件', '可点击右侧 ↓ 单独提取下载'));
   return box;
 }
 
@@ -336,10 +383,14 @@ function resolveZipPath(baseDir, target) {
 }
 
 async function renderDocx(buf, makeUrl) {
-  const zip = readZip(buf);
+  const zip = readZip(buf, MAX_UNZIP_TOTAL);
   const docXml = await zip.get('word/document.xml');
   if (!docXml) throw new Error('文件里没有正文（word/document.xml）');
-  const parse = (bytes) => new DOMParser().parseFromString(new TextDecoder().decode(bytes), 'application/xml');
+  const parse = (bytes) => {
+    const xml = new TextDecoder().decode(bytes);
+    if (/<!(DOCTYPE|ENTITY)/i.test(xml)) throw new Error('文档结构异常，请下载后查看');   // 正常的 Word 文件不会有，用来防实体膨胀
+    return new DOMParser().parseFromString(xml, 'application/xml');
+  };
   const doc = parse(docXml);
 
   const rels = {};
@@ -373,7 +424,7 @@ async function renderDocx(buf, makeUrl) {
     let url = null;
     if (MIME[ext] && ext !== 'pdf') {
       const bytes = await zip.get(path);
-      if (bytes) url = makeUrl(new Blob([bytes], { type: MIME[ext] }));
+      if (bytes) url = await mediaUrl(path, new Blob([bytes]), makeUrl);
     }
     imgCache[target] = url;
     return url;
@@ -476,9 +527,12 @@ async function renderDocx(buf, makeUrl) {
     return node;
   }
 
+  let blocks = 0;
   async function block(parent, target) {
     for (const c of kids(parent)) {
+      if (blocks >= MAX_BLOCKS) return;
       const n = ln(c);
+      if (n === 'p' || n === 'tbl') blocks++;
       if (n === 'p') target.appendChild(await para(c));
       else if (n === 'tbl') {
         const t = document.createElement('table');
@@ -487,7 +541,7 @@ async function renderDocx(buf, makeUrl) {
           for (const tc of kids(tr).filter((x) => ln(x) === 'tc')) {
             const td = document.createElement('td');
             const span = attr(find(tc, 'gridSpan')[0], 'val');
-            if (span) td.colSpan = +span;
+            if (+span > 0) td.colSpan = Math.min(100, +span);
             await block(tc, td);
             row.appendChild(td);
           }
@@ -501,7 +555,9 @@ async function renderDocx(buf, makeUrl) {
     }
   }
 
+  if (!body) throw new Error('文件里没有正文');
   await block(body, root);
+  if (blocks >= MAX_BLOCKS) root.appendChild(el('div', 'pv-note', '文档过长，仅显示前一部分，完整内容请下载'));
   // 补上未被正文引用的孤立批注
   for (const cm of commentsMap.values()) {
     if (!cm.num) { cm.num = usedComments.length + 1; usedComments.push(cm); }
@@ -541,14 +597,18 @@ function readCFB(buf) {
     if (head.startsWith('{\\rtf')) throw new Error('这个 .doc 实际是 RTF 格式，暂不支持预览，请下载后查看');
     throw new Error('不是有效的 Word 97-2003 文档');
   }
-  const ss = 1 << dv.getUint16(0x1e, true);
-  const mss = 1 << dv.getUint16(0x20, true);
-  const nFat = dv.getUint32(0x2c, true);
+  const broken = () => new Error('文件结构损坏，请下载后用 Word 打开');
+  const shift = dv.getUint16(0x1e, true);
+  if ((shift !== 9 && shift !== 12) || dv.getUint16(0x20, true) !== 6) throw broken();   // 规范只允许这两种扇区大小
+  const ss = 1 << shift;
+  const mss = 64;
+  const maxSecs = Math.ceil(u8.length / ss);
+  const nFat = Math.min(dv.getUint32(0x2c, true), maxSecs);
   const dirStart = dv.getInt32(0x30, true);
   const cutoff = dv.getUint32(0x38, true);
   const miniFatStart = dv.getInt32(0x3c, true);
   const difStart = dv.getInt32(0x44, true);
-  const nDif = dv.getUint32(0x48, true);
+  const nDif = Math.min(dv.getUint32(0x48, true), maxSecs);
   const secOff = (sid) => (sid + 1) * ss;
   const per = ss / 4;
 
@@ -573,7 +633,8 @@ function readCFB(buf) {
   };
   const readBig = (start, size) => {
     const secs = chain(start, fat);
-    const out = new Uint8Array(size ?? secs.length * ss);
+    // 声明的长度不能超过实际扇区总量，否则几个字节就能让页面申请几 GB 内存
+    const out = new Uint8Array(Math.min(size ?? Infinity, secs.length * ss));
     let p = 0;
     for (const s of secs) {
       const n = Math.min(ss, out.length - p);
@@ -591,7 +652,7 @@ function readCFB(buf) {
   for (let o = 0; o + 128 <= dir.length; o += 128) {
     const type = dir[o + 0x42];
     if (!type) continue;
-    const nl = ddv.getUint16(o + 0x40, true);
+    const nl = Math.min(64, ddv.getUint16(o + 0x40, true));
     let name = '';
     for (let i = 0; i < Math.max(0, nl / 2 - 1); i++) name += String.fromCharCode(ddv.getUint16(o + i * 2, true));
     entries.push({ name, type, start: ddv.getInt32(o + 0x74, true), size: ddv.getUint32(o + 0x78, true) });
@@ -608,13 +669,13 @@ function readCFB(buf) {
       const e = entries.find((x) => x.type === 2 && x.name === name);
       if (!e) return null;
       if (e.size >= cutoff) return readBig(e.start, e.size);
-      const out = new Uint8Array(e.size);
+      const out = new Uint8Array(Math.min(e.size, miniStream.length));
       let p = 0;
       for (const s of chain(e.start, miniFat)) {
-        const n = Math.min(mss, e.size - p);
+        const n = Math.min(mss, out.length - p);
+        if (n <= 0) break;
         out.set(miniStream.subarray(s * mss, s * mss + n), p);
         p += n;
-        if (p >= e.size) break;
       }
       return out;
     },
@@ -627,6 +688,7 @@ function docText(cfb) {
   if (!wd) throw new Error('不是 Word 文档（缺少 WordDocument）');
   const dv = new DataView(wd.buffer, wd.byteOffset, wd.byteLength);
   if (dv.getUint16(0, true) !== 0xa5ec) throw new Error('不是 Word 97-2003 文档（可能是更早的 Word 6/95 格式）');
+  if (wd.length < 512) throw new Error('文件结构损坏，请下载后用 Word 打开');
   const flags = dv.getUint16(0x0a, true);
   if (flags & 0x0100) throw new Error('文档已加密，无法预览');
   const table = cfb.get(flags & 0x0200 ? '1Table' : '0Table');
@@ -641,16 +703,16 @@ function docText(cfb) {
   const tv = new DataView(table.buffer, table.byteOffset, table.byteLength);
   let q = fcClx;
   const end = fcClx + lcbClx;
-  while (q < end && table[q] === 0x01) q += 3 + tv.getInt16(q + 1, true);   // 跳过 Prc
+  while (q < end && table[q] === 0x01) q += 3 + Math.max(0, tv.getInt16(q + 1, true));   // 跳过 Prc；长度为负时会原地打转
   if (table[q] !== 0x02) throw new Error('无法解析文档结构');
   const lcb = tv.getUint32(q + 1, true);
   const plc = q + 5;
-  const n = (lcb - 4) / 12;
+  const n = Math.min(Math.floor((lcb - 4) / 12), Math.floor((table.length - plc) / 12));
   const utf16 = new TextDecoder('utf-16le');
   let cp1252;
   try { cp1252 = new TextDecoder('windows-1252'); } catch { cp1252 = new TextDecoder('latin1'); }
   let text = '';
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < n && text.length < MAX_CHARS; i++) {
     const cpS = tv.getUint32(plc + i * 4, true);
     if (cpS >= ccpText) break;
     const cpE = Math.min(tv.getUint32(plc + (i + 1) * 4, true), ccpText);
@@ -664,19 +726,25 @@ function docText(cfb) {
       text += utf16.decode(wd.subarray(fc, fc + len * 2));
     }
   }
-  return text;
+  return text.slice(0, MAX_CHARS);
 }
 
 function renderDoc(buf) {
-  const text = docText(readCFB(buf));
+  let text;
+  try { text = docText(readCFB(buf)); } catch (e) {
+    if (e instanceof RangeError) throw new Error('文件结构损坏，请下载后用 Word 打开');   // 读到了文件外面
+    throw e;
+  }
   const root = el('div', 'pv-docx pv-doc-plain pv-zoomable');
   root.appendChild(el('div', 'pv-note', '旧版 .doc 文件仅预览文字内容（不含图片、公式和排版），完整效果请下载后用 Word 打开'));
   let cur = '';
   let table = null;
   let row = null;
   let lastCell = false;
+  let rows = 0;      // 已生成的段落 / 表格行数
   const fields = []; // 域：0x13 开始，0x14 分隔（之后是显示结果），0x15 结束
   const flushPara = () => {
+    rows++;
     table = null;
     const p = el('p');
     if (cur.trim()) p.textContent = cur; else p.innerHTML = '&nbsp;';
@@ -685,11 +753,12 @@ function renderDoc(buf) {
   };
   const pushCell = () => {
     if (!table) { table = el('table'); root.appendChild(table); }
-    if (!row) { row = el('tr'); table.appendChild(row); }
+    if (!row) { row = el('tr'); table.appendChild(row); rows++; }
     row.appendChild(el('td', '', cur.trim()));
     cur = '';
   };
   for (const ch of text) {
+    if (rows > MAX_BLOCKS) { cur += '\n……（文档过长，仅显示前一部分，完整内容请下载）'; break; }
     const c = ch.charCodeAt(0);
     if (c === 0x13) { fields.push('code'); continue; }
     if (c === 0x14) { if (fields.length) fields[fields.length - 1] = 'result'; continue; }
