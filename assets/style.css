@@ -828,6 +828,8 @@ input[type=range]::-moz-range-thumb { width: 14px; height: 14px; border-radius: 
 .pv-box.full .pv-zip { flex-direction: row; }
 .pv-box.full .pv-zip-list { max-height: none; width: 290px; border-bottom: 0; border-right: 1px solid var(--line); }
 
+div.mc-link:hover .mc-name { color: var(--navy); }
+
 /* ---------- 研究主题 ---------- */
 .hero-text { min-width: 0; }
 .hero-desc { max-width: 760px; white-space: pre-line; line-height: 1.65; color: rgba(232, 243, 255, .92); }

@@ -1,13 +1,13 @@
 // 引用后面的 ?v= 是版本号：改过 js / css / config 后，把全站的版本号统一加一。
 // 浏览器据此不会混用新旧文件；已经打开的旧页面也据此提示刷新（见 checkVersion）
-import { api } from './api.js?v=4';
-import { createLogic } from './logic.js?v=4';
+import { api } from './api.js?v=5';
+import { createLogic } from './logic.js?v=5';
 import {
   esc, fmtDate, fmtShort, today, relTime, fmtSize, avatar, avatarColor, icon,
   toast, openModal, confirmDialog, busy,
-} from './ui.js?v=4';
-import { buildPreview, previewKind, opensInTab, safeBlob, typeLabel, invalidatePreview, clearPreviewCache } from './preview.js?v=4';
-import { mountNetCanvases } from './bg-net.js?v=4';
+} from './ui.js?v=5';
+import { buildPreview, previewKind, opensInTab, safeBlob, typeLabel, invalidatePreview, clearPreviewCache } from './preview.js?v=5';
+import { mountNetCanvases } from './bg-net.js?v=5';
 
 const cfg = window.APP_CONFIG;
 // 阶段的含义看 flag（见 config.js），名称随便改都不影响提醒、统计和筛选。
@@ -552,6 +552,8 @@ function attentionHtml(ps, notices, topic = '') {
   const opinions = UI.cmPendingOnly ? waiting : allOpinions;
   const shown = opinions.slice(0, UI.moreComments ? 20 : 4);
 
+  const partner = isPartner();   // 代理这边只统计自己机构提的意见
+  const title = partner ? '你们提的意见' : '专利中心 / 老师意见';
   const showNoticeTab = can('comment') && notices.length > 0;
   const activeTab = showNoticeTab ? (UI.homeTab || 'notices') : 'comments';
   const opinionsBody = shown.map(opinionRow).join('')
@@ -560,8 +562,8 @@ function attentionHtml(ps, notices, topic = '') {
     <div class="hp-head">
       ${showNoticeTab ? `<div class="hp-tabs">
         <button class="hp-tab ${activeTab === 'notices' ? 'on' : ''}" data-action="home-tab" data-tab="notices">待查看的新动态 <span class="count hot">${notices.length}</span></button>
-        <button class="hp-tab ${activeTab === 'comments' ? 'on' : ''}" data-action="home-tab" data-tab="comments">专利中心 / 老师意见 <span class="count">${allOpinions.length}</span></button>
-      </div>` : `<h2 class="sec-title in-card" style="margin:0">专利中心 / 老师意见 <span class="count">${allOpinions.length}</span></h2>`}
+        <button class="hp-tab ${activeTab === 'comments' ? 'on' : ''}" data-action="home-tab" data-tab="comments">${title} <span class="count">${allOpinions.length}</span></button>
+      </div>` : `<h2 class="sec-title in-card" style="margin:0">${title} <span class="count">${allOpinions.length}</span></h2>`}
       <div class="hp-right">
         ${activeTab === 'notices'
           ? `<button class="link-btn" data-action="dismiss-all" data-topic="${topic}" style="padding:0">全部忽略</button>`
@@ -572,7 +574,7 @@ function attentionHtml(ps, notices, topic = '') {
       </div>
     </div>
     ${activeTab === 'notices'
-      ? `<p class="muted small nt-tip">你上次处理之后新增的提交、文件、阶段变化和代理意见。你在该条目里留下意见或上传文件后自动消失，也可以点「忽略」。</p>${noticeList(notices)}`
+      ? `<p class="muted small nt-tip">${partner ? '你们上次处理之后新增的提交、文件和回复。提交意见后自动消失，也可以点「忽略」。' : '你上次处理之后新增的提交、文件、阶段变化和代理意见。你在该条目里留下意见或上传文件后自动消失，也可以点「忽略」。'}</p>${noticeList(notices)}`
       : `${opinionsBody}${opinions.length > 4 ? `<button class="link-btn" data-action="more-comments">${UI.moreComments ? '收起' : `查看更多（共 ${opinions.length} 条）`}</button>` : ''}`}
   </section>`;
 }
@@ -737,31 +739,32 @@ function stageBar(list) {
     <div class="stage-legend">${segs.map(([s, n]) => `<span><i style="background:${s.color}"></i>${esc(s.name)} <b>${n}</b></span>`).join('')}</div>`;
 }
 
-// list：专题页只传本主题的条目
-function memberCard(m, list = null) {
+// list：专题页、代理工作台传入限定范围且排好序的条目；keep：默认显示几篇
+function memberCard(m, list = null, keep = 3) {
   const scoped = !!list;
-  list = (list || patentsOf(m.id)).slice().sort((a, b) => ts(a.created_at) - ts(b.created_at));
+  const partner = isPartner();
+  if (!partner) list = (list || patentsOf(m.id)).slice().sort((a, b) => ts(a.created_at) - ts(b.created_at));   // 课题组这边始终按新建顺序
   const done = list.filter(isDone).length;
   const nNew = list.filter((p) => logic.pendingOf(p).length).length;
   const open = UI.expanded.has(m.id);
   return `<div class="card member-card ${open ? 'expanded' : ''}" data-card="${m.id}">
     <div class="mc-head">
-      <a class="mc-link" href="#/member/${m.id}">
+      ${partner ? '<div class="mc-link">' : `<a class="mc-link" href="#/member/${m.id}">`}
         ${avatar(m, 'lg')}
-        <div class="mc-who"><div class="mc-name">${esc(m.name)} <span class="role-tag">${esc(roleOf(m).label)}</span></div>
+        <div class="mc-who"><div class="mc-name">${esc(m.name)}${partner ? '' : ` <span class="role-tag">${esc(roleOf(m).label)}</span>`}</div>
           <div class="muted small">${list.length} 篇${done ? ` · <span class="good-text">已完成 ${done}</span>` : ''}${nNew ? ` · <span class="warn-text">${nNew} 篇意见待回复</span>` : ''}</div></div>
-      </a>
+      ${partner ? '</div>' : '</a>'}
       ${!scoped && canDelMember(m) ? `<button class="icon-btn subtle mc-del" data-action="del-member" data-id="${m.id}" title="${m.id === S.me.id ? '注销我的账号' : '停用 / 删除账号'}">${icon.trash}</button>` : ''}
     </div>
     ${stageBar(list)}
     <ul class="mc-list">
-      ${list.map((p, i) => `<li class="${i >= 3 ? 'extra' : ''} ${isDone(p) ? 'done' : ''}"><a href="#/patent/${p.id}">
+      ${list.map((p, i) => `<li class="${i >= keep ? 'extra' : ''} ${isDone(p) ? 'done' : ''}"><a href="#/patent/${p.id}">
         <span class="mc-t">${isDone(p) ? `<span class="done-ic">${icon.check}</span>` : ''}${esc(p.title)}</span>
         <span class="mc-b">${dueAlertBadge(p)}${pendingBadge(p)}${noticeBadge(p)}</span>
         ${bar(p.progress, 'thin')}<span class="mc-p">${p.progress}%</span>${pill(p.stage, 'sm')}</a></li>`).join('')}
       ${!list.length ? '<li class="more">暂无条目</li>' : ''}
     </ul>
-    ${list.length > 3 ? `<button class="mc-more" data-action="toggle-card" data-id="${m.id}">
+    ${list.length > keep ? `<button class="mc-more" data-action="toggle-card" data-id="${m.id}">
       <span class="when-closed">展开全部 ${list.length} 篇</span><span class="when-open">收起</span>${icon.down}</button>` : ''}
   </div>`;
 }
@@ -773,7 +776,7 @@ function viewMember(m) {
   const submitted = list.filter(isSubmitted).length;
   const self = m.id === S.me.id;
   const canNew = m.is_active && (can('edit_all') || (can('own') && self));
-  const rows = list.map(itemRow).join('') || `<div class="empty">还没有条目${canNew ? '，点击右上角「新建条目」添加' : ''}</div>`;
+  const rows = list.map((p) => itemRow(p)).join('') || `<div class="empty">还没有条目${canNew ? '，点击右上角「新建条目」添加' : ''}</div>`;
   return `
     <div class="crumbs"><a href="#/">总览</a>${icon.chevron}<span>${esc(m.name)}</span></div>
     <div class="page-head">
@@ -814,19 +817,25 @@ function itemRow(p) {
 
 // ======================= 代理机构工作台 =======================
 // 只有开放给本机构的条目；没有成员卡片、统计和其他机构的任何信息
+// 排序：已提交、修改中 → 受理、审查、答辩 → 已完成 → 还没提交；同一档里最近有动静的在前
+const wsRank = (p) => { const f = flagOf(p); return f === 'done' ? 2 : ['filed', 'oa'].includes(f) ? 1 : isSubmitted(p) ? 0 : 3; };
+const lastActive = (p) => Math.max(ts(p.updated_at), ...eventsOf(p.id).map((e) => ts(e.created_at)), ...filesOf(p.id).map((f) => ts(f.created_at)));
+function bySubmission(list) {
+  const key = new Map(list.map((p) => [p.id, [wsRank(p), lastActive(p)]]));
+  return list.slice().sort((a, b) => key.get(a.id)[0] - key.get(b.id)[0] || key.get(b.id)[1] - key.get(a.id)[1]);
+}
 const WS_TABS = [
+  ['all', '全部', () => true],
   ['wait', '待审', (p) => logic.awaitingReview(p) > 0],
   ['back', '已返回修改', (p) => flagOf(p) === 'revise'],
   ['filed', '已受理', (p) => ['filed', 'oa', 'done'].includes(flagOf(p))],
   ['due', '临期 / 逾期', isDueAlert],
-  ['all', '全部', () => true],
 ];
 function viewWorkspace(notices) {
   const groups = WS_TABS.map(([key, label, fn]) => ({ key, label, list: S.patents.filter(fn) }));
-  const cur = groups.find((g) => g.key === UI.wsTab) || groups.find((g) => g.key === 'wait' && g.list.length) || groups[groups.length - 1];
-  const list = cur.list.slice().sort((a, b) => String(a.due_date || '9').localeCompare(String(b.due_date || '9')) || ts(b.updated_at) - ts(a.updated_at));
-  return `
-    <section class="hero-band band-navy">
+  const cur = groups.find((g) => g.key === UI.wsTab) || groups[0];
+  const list = bySubmission(cur.list);
+  const hero = `<section class="hero-band band-navy">
       <canvas class="net-canvas" data-net data-theme="dark" data-density="0.6" aria-hidden="true"></canvas>
       <div class="hero-top"><div>
         <h1 class="hero-title">${esc(S.who.agency_name)} <span class="hero-en">WORKSPACE</span></h1>
@@ -834,13 +843,16 @@ function viewWorkspace(notices) {
       </div></div>
       <div class="stats">${groups.map((g) => `<button class="stat ${g.key === cur.key ? 'on' : ''} ${g.list.length && g.key === 'wait' ? 'warn' : ''} ${g.list.length && g.key === 'due' ? 'due-alert' : ''}" data-action="ws-tab" data-tab="${g.key}">
         <div class="stat-v">${g.list.length}</div><div class="stat-k">${g.label}</div></button>`).join('')}</div>
-    </section>
-    ${notices.length ? `<section class="card home-panel">
-      <div class="hp-head"><h2 class="sec-title in-card" style="margin:0">待查看的新动态 <span class="count hot">${notices.length}</span></h2>
-        <button class="link-btn" data-action="dismiss-all" style="padding:0">全部忽略</button></div>
-      <p class="muted small nt-tip">你们上次处理之后新增的提交、文件和回复。提交意见后自动消失，也可以点「忽略」。</p>${noticeList(notices)}</section>` : ''}
+    </section>`;
+  // 点了某一类：直接列出这一类的条目
+  if (cur.key !== 'all') return `${hero}
     <h2 class="sec-title accent-bar">${cur.label} <span class="count">${list.length}</span></h2>
-    <div class="item-list" style="margin-top:0">${list.map(itemRow).join('') || `<div class="empty">${cur.key === 'wait' ? '没有等待审核的条目' : '这里还没有条目'}</div>`}</div>`;
+    <div class="item-list" style="margin-top:0">${list.map((p) => itemRow(p)).join('') || `<div class="empty">${cur.key === 'wait' ? '没有等待审核的条目' : '这里还没有条目'}</div>`}</div>`;
+  // 「全部」：和课题组的总览同一套版式。成员按各自最靠前的那篇排，卡片默认只露最相关的两篇
+  return `${hero}${attentionHtml(S.patents, notices)}${feedHtml(S.patents)}
+    <h2 class="sec-title accent-bar">成员进度</h2>
+    <div class="member-grid">${[...group(list, 'owner_id')].map(([id, l]) => memberCard(profile(id) || { id, name: '已删除成员' }, l, 2)).join('')
+      || '<div class="empty">还没有交给你们的条目</div>'}</div>`;
 }
 
 // ======================= 条目详情（支持局部刷新，不打断右侧文档阅读） =======================
