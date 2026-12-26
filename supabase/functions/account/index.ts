@@ -1,5 +1,5 @@
 // =====================================================================
-//  Supabase Edge Function: account（v3）
+//  Supabase Edge Function: account（v4）
 //  负责所有「需要管理员密钥」的账号操作（密钥只存在 Supabase 服务器上，不会出现在网页里）：
 //    info       （公开）是否需要注册码、服务版本
 //    check      （公开）姓名 / 别名能不能注册；设了注册码时必须先给对注册码才回答，防止外人试出名单
@@ -19,7 +19,7 @@
 //    ALLOWED_ORIGINS   只允许哪些网站调用，多个用逗号分隔，例如 https://xxx.github.io（不带结尾斜杠和路径）
 // =====================================================================
 
-const VERSION = 3;
+const VERSION = 4;
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? Deno.env.get('SERVICE_ROLE_KEY') ?? '';
 const EMAIL_DOMAIN = Deno.env.get('EMAIL_DOMAIN') ?? 'team.local';
@@ -199,7 +199,8 @@ async function handle(req: Request, body: any) {
     await limit(`login:ip:${ip}`, 30, 60);
     await limit(`login:name:${login}`, 10, 600);
     await limit('login:all', 300, 300);
-    const username: string | null = await rpc('resolve_login', { p_login: login });
+    // alias_only：网页已经按用户名试过密码，这里只按姓名 / 别名找，避免输错一次密码算两次
+    const username: string | null = await rpc('resolve_login', { p_login: login, ...(body.alias_only ? { p_skip_exact: true } : {}) });
     let session: any = null;
     if (username) {
       const r = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {

@@ -37,6 +37,8 @@ export function createLogic(ctx) {
 
   function isOpinion(it, p) {
     if (it.attached || byOwner(it, p) || isReply(it)) return false;
+    const mine = ctx.me()?.agency_id;
+    if (mine && it.agency !== mine) return false;   // 代理看得到老师的批注，但那是给撰写人的：代理这边只跟踪自己的意见处理到哪了
     if (it.type === 'file') return !!(it.by || it.agency);
     // 作者账号已删除时，正式意见仍然算数；普通备注分不清是不是原撰写人写的，不算
     return ['feedback', 'advisor'].includes(it.kind) || (it.kind === 'note' && !!(it.by || it.agency));
@@ -81,6 +83,8 @@ export function createLogic(ctx) {
   }
 
   // ---- 审核人 ----
+  // 课题组内部审核人写的批注、备注（不含撰写人自己的）
+  const isComment = (it, p) => !it.agency && !byOwner(it, p) && ['advisor', 'note'].includes(it.kind);
   // 这篇现在是不是正等着我这一方审：导师审核 → 课题组审核人；交专利中心审核 → 合作机构
   function awaitingReview(p) {
     const me = ctx.me();
@@ -91,7 +95,7 @@ export function createLogic(ctx) {
     for (const it of itemsOf(p)) {
       if (it.kind === 'assign') continue;
       const ours = me.agency_id ? it.agency === me.agency_id : !it.agency && !byOwner(it, p);
-      if (!ours) handed = Math.max(handed, it.at);
+      if (!ours) { if (!isComment(it, p)) handed = Math.max(handed, it.at); }   // 老师批注不算重新送审
       else if (it.type === 'file' || ['feedback', 'advisor'].includes(it.kind)) answered = Math.max(answered, it.at);   // 只写「收到」不算审完
       else if (it.kind === 'stage') handed = Math.max(handed, it.at);
     }
@@ -110,7 +114,7 @@ export function createLogic(ctx) {
   function concernsMe(it, p) {
     const me = ctx.me();
     if (it.attached || it.kind === 'assign') return false;
-    if (me.agency_id) return it.agency !== me.agency_id;
+    if (me.agency_id) return it.agency !== me.agency_id && !isComment(it, p);
     if (it.by === me.id) return false;
     if (it.agency || byOwner(it, p)) return true;                       // 代理的新意见；撰写人的提交、文件、阶段变更
     return it.type === 'file' || ['submit', 'revise'].includes(it.kind);  // 其他老师 / 管理员替撰写人传的材料；他们自己的批注不打扰

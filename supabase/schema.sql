@@ -1,5 +1,5 @@
 -- =====================================================================
---  专利进度看板 · Supabase 数据库初始化 / 升级脚本（v3：多代理机构隔离）
+--  专利进度看板 · Supabase 数据库初始化 / 升级脚本（v4：研究主题 + 多代理机构隔离）
 --  用法：Supabase 控制台 → SQL Editor → New query → 粘贴全部 → Run
 --  可重复执行：新项目直接建表；旧版本会自动迁移，不会清空数据
 --
@@ -7,7 +7,8 @@
 --    课题组成员（agency_id 为空）  能看全部条目；能改什么由角色决定
 --    代理机构成员（agency_id 非空）只能看「分配给本机构、且已开放」的条目，
 --                                  并且只能看其中标为「对外共享」的记录和文件；
---                                  只能提意见 / 备注 / 传文件，不能改条目
+--                                  只能提意见 / 备注 / 传文件，不能改条目；看不到主题
+--    主题由管理员创建；条目归到哪个主题，撰写人本人和管理员都能选
 --    账号停用、机构停用、会话被踢出  旧令牌立即什么都读不到
 -- =====================================================================
 
@@ -26,7 +27,7 @@ begin
   for r in
     select schemaname, tablename, policyname from pg_policies
     where (schemaname = 'public' and tablename in
-            ('roles','agencies','profiles','roster','app_settings','patents','events','files','notice_marks'))
+            ('roles','agencies','topics','profiles','roster','app_settings','patents','events','files','notice_marks'))
        or (schemaname = 'storage' and tablename = 'objects'
             and (coalesce(qual, '') || coalesce(with_check, '')) like '%patent-files%')
   loop
@@ -48,7 +49,8 @@ begin
     'public.is_admin()', 'public.perm(text)', 'public.can_write_patent_path(text)', 'public.can_write_patent(uuid)',
     'public.guard_profile_update()', 'public.guard_event_update()', 'public.guard_file_update()',
     'public.ensure_manager_exists()', 'public.touch_updated_at()',
-    'public.mark_seen(uuid[])', 'public.delete_member(uuid,uuid)']
+    'public.mark_seen(uuid[])', 'public.delete_member(uuid,uuid)',
+    'public.assign_agency(uuid[],uuid,boolean,uuid[],boolean)', 'public.resolve_login(text)']   -- 这两个加了参数，旧的不删会重名
   loop
     begin
       execute 'drop function if exists ' || f;
@@ -101,6 +103,20 @@ create table if not exists public.agencies (
   created_at timestamptz not null default now()
 );
 create unique index if not exists agencies_name_uniq on public.agencies (lower(btrim(name)));
+
+-- ---------- 2b. 研究主题（一组相关条目，仅课题组内部可见） ----------
+create table if not exists public.topics (
+  id                uuid primary key default gen_random_uuid(),
+  name              text not null check (btrim(name) <> ''),
+  description       text not null default '',
+  color             text not null default '#0b5eb2',
+  default_agency_id uuid references public.agencies(id) on delete set null,   -- 意向机构：只用来预选，不会自动分配
+  sort_order        int not null default 0,
+  created_at        timestamptz not null default now()
+);
+create unique index if not exists topics_name_uniq on public.topics (lower(btrim(name)));
+alter table public.topics drop constraint if exists topics_color_check;
+alter table public.topics add constraint topics_color_check check (color ~ '^#[0-9a-fA-F]{6}$');
 
 -- ---------- 3. 成员（与登录账号一一对应） ----------
 create table if not exists public.profiles (
@@ -187,6 +203,10 @@ alter table public.patents add column if not exists deleted_at     timestamptz; 
 alter table public.patents add column if not exists deleted_by     uuid references public.profiles(id) on delete set null;
 create index if not exists patents_owner_idx  on public.patents(owner_id);
 create index if not exists patents_agency_idx on public.patents(agency_id);
+alter table public.patents add column if not exists topic_id uuid;                                  -- 空 = 未分类；主题被删时自动变回未分类
+alter table public.patents drop constraint if exists patents_topic_id_fkey;
+alter table public.patents add constraint patents_topic_id_fkey foreign key (topic_id) references public.topics(id) on delete set null;
+create index if not exists patents_topic_idx on public.patents(topic_id);
 
 -- ---------- 7. 进展记录 ----------
 create table if not exists public.events (
@@ -238,7 +258,7 @@ alter table public.files add constraint files_path_matches_patent
 
 -- 可见范围：internal 仅课题组 | shared 合作机构也能看
 -- 存量数据只在第一次加这一列时判断一次，以后重跑脚本不会再动：
---   老师批注 → 仅内部；已经交过专利中心的条目 → 对外共享；其余 → 仅内部
+--   已经交过专利中心的条目 → 对外共享（备注除外）；其余 → 仅内部
 do $$
 declare
   handed uuid[];
@@ -251,7 +271,7 @@ begin
 
     alter table public.events add column visibility text;
     update public.events set visibility =
-      case when kind <> 'advisor' and patent_id = any (handed) then 'shared' else 'internal' end;
+      case when kind <> 'note' and patent_id = any (handed) then 'shared' else 'internal' end;
     alter table public.events alter column visibility set not null;
 
     alter table public.files add column visibility text;
@@ -263,6 +283,28 @@ alter table public.events drop constraint if exists events_visibility_check;
 alter table public.events add constraint events_visibility_check check (visibility in ('internal', 'shared'));
 alter table public.files drop constraint if exists files_visibility_check;
 alter table public.files add constraint files_visibility_check check (visibility in ('internal', 'shared'));
+
+-- 从 v3 升上来的库只执行一次：v3 曾把老师批注一律设为仅内部、把课题组的备注一起共享，按现在的规则改过来。
+-- 之后在网页上单条改过的可见范围，重跑脚本不会再动
+do $$
+begin
+  if not exists (select 1 from public.app_settings where key = 'v4_visibility') then
+    with hit as (
+      update public.events e set visibility = 'shared'
+      from public.patents p
+      where p.id = e.patent_id and e.kind = 'advisor' and e.agency_id is null and e.visibility = 'internal'
+        and (p.stage in ('交专利中心审核', '返回修改', '已提交受理', '实质审查', 'OA 答辩', '已授权/登记')
+             or (p.agency_id is not null and p.agency_visible)
+             or exists (select 1 from public.events x where x.patent_id = p.id and x.kind in ('submit', 'feedback')))
+      returning e.id)
+    update public.files f set visibility = 'shared' from hit where f.event_id = hit.id;
+    with hit as (
+      update public.events set visibility = 'internal'
+      where kind = 'note' and agency_id is null and visibility = 'shared' returning id)
+    update public.files f set visibility = 'internal' from hit where f.event_id = hit.id and f.agency_id is null;
+    insert into public.app_settings (key, value) values ('v4_visibility', 'done');
+  end if;
+end $$;
 
 -- ---------- 9. 已读标记（每人一份；lane 为空 = 整篇，否则只针对某一位审阅人 / 某一家机构） ----------
 create table if not exists public.notice_marks (
@@ -385,14 +427,14 @@ as $$
      and exists (select 1 from public.patents p where p.id = pid and p.deleted_at is null);
 $$;
 
--- 没有指定可见范围时的默认值：代理写的 → 共享；老师批注、备注 → 仅内部；其余看这篇是否已对机构开放
+-- 没有指定可见范围时的默认值：代理写的 → 共享；备注 → 仅内部；其余（含老师批注）看这篇是否已对机构开放
 create or replace function private.default_visibility(pid uuid, p_kind text, p_agency uuid)
 returns text
 language sql stable security definer set search_path = ''
 as $$
   select case
     when p_agency is not null then 'shared'
-    when p_kind in ('advisor', 'note') then 'internal'
+    when p_kind = 'note' then 'internal'
     when exists (select 1 from public.patents p where p.id = pid and p.agency_id is not null and p.agency_visible) then 'shared'
     else 'internal' end;
 $$;
@@ -536,7 +578,7 @@ begin
   return null;
 end;
 $$;
-create trigger pt_keep_manager after update of role, is_active on public.profiles
+create trigger pt_keep_manager after update of role, is_active or delete on public.profiles
   for each row execute function private.keep_manager();
 create trigger pt_keep_manager after update or delete on public.roles
   for each row execute function private.keep_manager();
@@ -569,6 +611,15 @@ begin
     where r.id <> new.id and lower(k.key) = any (v_keys) limit 1;
     if v_hit is not null then
       raise exception '「%」已经是名单里「%」的姓名或别名', v_hit, v_who;
+    end if;
+    -- 也不能和别人改过的显示名相同，否则两个人都没法用姓名登录（只查这次新填的，不翻旧账）
+    if tg_op = 'UPDATE' then
+      v_keys := array(select k from unnest(v_keys) k where k <> all (array(select lower(o) from unnest(array_append(old.aliases, old.name)) o)));
+    end if;
+    select p.name into v_hit from public.profiles p
+    where p.id is distinct from new.user_id and lower(btrim(p.name)) = any (v_keys) limit 1;
+    if v_hit is not null then
+      raise exception '「%」已经是另一位成员的显示名', v_hit;
     end if;
   end if;
   return new;
@@ -882,15 +933,16 @@ on conflict (id) do nothing;
 -- =====================================================================
 --  行级权限（RLS）
 -- =====================================================================
-revoke all on public.roles, public.agencies, public.profiles, public.roster, public.app_settings,
+revoke all on public.roles, public.agencies, public.topics, public.profiles, public.roster, public.app_settings,
               public.patents, public.events, public.files, public.notice_marks from anon, authenticated;
 -- 新版 Supabase 对新建的表不再默认授权，登录用户和账号服务（service_role）都要显式授予
-grant select, insert, update, delete on public.roles, public.agencies, public.profiles, public.roster, public.app_settings,
+grant select, insert, update, delete on public.roles, public.agencies, public.topics, public.profiles, public.roster, public.app_settings,
               public.patents, public.events, public.files, public.notice_marks to authenticated, service_role;
 grant usage on schema public to authenticated, service_role;
 
 alter table public.roles        enable row level security;
 alter table public.agencies     enable row level security;
+alter table public.topics       enable row level security;
 alter table public.profiles     enable row level security;
 alter table public.roster       enable row level security;
 alter table public.app_settings enable row level security;
@@ -911,6 +963,12 @@ create policy roles_keep_agency on public.roles as restrictive for delete to aut
 create policy agencies_select on public.agencies for select to authenticated
   using ((select private.is_internal()));
 create policy agencies_write on public.agencies for all to authenticated
+  using ((select private.perm('manage'))) with check ((select private.perm('manage')));
+
+-- 主题：只有课题组能读，只有管理员能建、改、删
+create policy topics_select on public.topics for select to authenticated
+  using ((select private.is_internal()));
+create policy topics_write on public.topics for all to authenticated
   using ((select private.perm('manage'))) with check ((select private.perm('manage')));
 
 -- 成员：课题组可读全部；代理只看得到同机构同事（合作条目的撰写人通过 partner_people 返回姓名）
@@ -1058,7 +1116,7 @@ returns jsonb
 language sql stable security definer set search_path = ''
 as $$
   select jsonb_build_object(
-    'version', 3, 'exists', p.id is not null, 'session', private.session_alive(),
+    'version', 4, 'exists', p.id is not null, 'session', private.session_alive(),
     'is_active', coalesce(p.is_active and coalesce(a.is_active, true), false),
     'can_manage', private.perm('manage'),
     'agency_id', p.agency_id, 'agency_name', a.name)
@@ -1150,10 +1208,11 @@ $$;
 -- 分配 / 更换 / 收回合作机构（可一次处理多篇）
 --   p_visible      是否立即对机构开放
 --   p_share_files  要共享的文件清单，课题组其余文件设为「仅内部」；传空值 = 保持现状
---   p_share_events true = 共享已有的「提交 / 修改 / 专利中心意见」记录；false = 课题组的记录都设为仅内部；空值 = 保持现状
+--   p_share_events true = 共享已有的「提交 / 修改 / 老师批注 / 专利中心意见」记录；false = 课题组的记录都设为仅内部；空值 = 保持现状
+--   p_share_team_files 批量分配用（此时不给 p_share_files）：共享课题组传的文件，随「备注」一起提交的除外
 create or replace function public.assign_agency(
   pids uuid[], p_agency uuid, p_visible boolean default true,
-  p_share_files uuid[] default null, p_share_events boolean default null)
+  p_share_files uuid[] default null, p_share_events boolean default null, p_share_team_files boolean default false)
 returns integer
 language plpgsql security definer set search_path = ''
 as $$
@@ -1170,12 +1229,35 @@ begin
   if p_agency is not null and p_share_files is not null then
     update public.files set visibility = case when id = any (p_share_files) then 'shared' else 'internal' end
     where patent_id = any (pids) and agency_id is null;
+  elsif p_agency is not null and p_share_team_files then
+    update public.files f set visibility = 'shared' from public.patents p
+    where p.id = f.patent_id and p.id = any (pids) and p.deleted_at is null and f.agency_id is null
+      and not exists (select 1 from public.events e where e.id = f.event_id and e.kind = 'note');
   end if;
   if p_agency is not null and p_share_events is not null then
     update public.events set visibility =
-      case when p_share_events and kind in ('submit', 'revise', 'feedback') then 'shared' else 'internal' end
+      case when p_share_events and kind in ('submit', 'revise', 'advisor', 'feedback') then 'shared' else 'internal' end
     where patent_id = any (pids) and agency_id is null and kind not in ('stage', 'assign');
   end if;
+  return n;
+end;
+$$;
+
+-- 批量归类：把条目归到某个主题；p_topic 为空 = 移出主题。不算条目内容变动，不刷新「更新时间」
+create or replace function public.assign_topic(pids uuid[], p_topic uuid)
+returns integer
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  n integer;
+begin
+  if not (private.perm('manage') or private.perm('edit_all')) then raise exception '只有管理员可以批量归类'; end if;
+  if p_topic is not null and not exists (select 1 from public.topics t where t.id = p_topic) then
+    raise exception '这个主题已经不存在，请刷新';
+  end if;
+  update public.patents set topic_id = p_topic
+  where id = any (pids) and deleted_at is null and topic_id is distinct from p_topic;
+  get diagnostics n = row_count;
   return n;
 end;
 $$;
@@ -1289,7 +1371,8 @@ end;
 $$;
 
 -- 登录时输入的姓名 / 别名 / 显示名 → 用户名；用户名完全相同的优先，匹配不到或匹配到多人时返回空
-create or replace function public.resolve_login(p_login text)
+-- p_skip_exact：网页已经按用户名试过密码了，只再按姓名 / 别名找，找到的还是同一个账号就不必重试
+create or replace function public.resolve_login(p_login text, p_skip_exact boolean default false)
 returns text
 language sql stable security definer set search_path = ''
 as $$
@@ -1300,8 +1383,9 @@ as $$
     union
     select p.id from public.profiles p, k where lower(btrim(p.name)) = k.v)
   select coalesce(
-    (select p.username from public.profiles p, k where p.username = k.v limit 1),
-    (select p.username from public.profiles p where (select count(*) from m) = 1 and p.id = (select id from m)));
+    (select p.username from public.profiles p, k where not p_skip_exact and p.username = k.v limit 1),
+    (select p.username from public.profiles p, k where (select count(*) from m) = 1 and p.id = (select id from m)
+      and not (p_skip_exact and p.username = k.v)));
 $$;
 
 -- 防爆破计数：同一个 bucket 在 p_window 秒内超过 p_max 次返回 false
@@ -1331,18 +1415,18 @@ grant  execute on all functions in schema private to authenticated, service_role
 revoke execute on function
   public.whoami(), public.partner_patents(), public.partner_people(), public.mark_seen(uuid[], text),
   public.add_record(uuid, text, text, date, text, uuid[], jsonb, jsonb), public.trash_patent(uuid), public.restore_patent(uuid),
-  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean), public.set_account_agency(uuid, uuid, text),
+  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_account_agency(uuid, uuid, text),
   public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage(),
-  public.revoke_user_sessions(uuid), public.resolve_login(text), public.hit_rate_limit(text, integer, integer)
+  public.revoke_user_sessions(uuid), public.resolve_login(text, boolean), public.hit_rate_limit(text, integer, integer)
 from public, anon, authenticated;
 grant execute on function
   public.whoami(), public.partner_patents(), public.partner_people(), public.mark_seen(uuid[], text),
   public.add_record(uuid, text, text, date, text, uuid[], jsonb, jsonb), public.trash_patent(uuid), public.restore_patent(uuid),
-  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean), public.set_account_agency(uuid, uuid, text),
+  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_account_agency(uuid, uuid, text),
   public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage()
 to authenticated;
 grant execute on function
-  public.revoke_user_sessions(uuid), public.resolve_login(text), public.hit_rate_limit(text, integer, integer)
+  public.revoke_user_sessions(uuid), public.resolve_login(text, boolean), public.hit_rate_limit(text, integer, integer)
 to service_role;
 
 -- 让接口立刻识别新的表和函数

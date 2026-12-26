@@ -73,7 +73,8 @@ export const icon = {
 
 // ---------- toast ----------
 let toastBox;
-export function toast(msg, type = 'info') {
+// action = { label, run, onClose }：带按钮的提示不会自动消失，点按钮执行，点 × 关掉
+export function toast(msg, type = 'info', action = null) {
   if (!toastBox) {
     toastBox = document.createElement('div');
     toastBox.className = 'toasts';
@@ -83,8 +84,17 @@ export function toast(msg, type = 'info') {
   el.className = `toast ${type}`;
   el.textContent = msg;
   toastBox.appendChild(el);
+  if (action) {
+    el.classList.add('sticky');
+    el.setAttribute('role', 'status');
+    el.insertAdjacentHTML('beforeend', `<button class="toast-btn" type="button">${esc(action.label)}</button><button class="toast-x" type="button" title="先不处理" aria-label="关闭">×</button>`);
+    el.querySelector('.toast-btn').onclick = action.run;
+    el.querySelector('.toast-x').onclick = () => { el.remove(); action.onClose?.(); };
+    return el;
+  }
   setTimeout(() => el.classList.add('out'), type === 'error' ? 4200 : 2400);
   setTimeout(() => el.remove(), type === 'error' ? 4600 : 2800);
+  return el;
 }
 
 // ---------- modal ----------

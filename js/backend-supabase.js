@@ -19,6 +19,8 @@ const DB_MSG = [
   [/profiles_agency_role|roster_agency_role/, '「代理机构」身份必须对应一家合作机构'],
   [/roles_agency_flags/, '「代理机构」角色不能拥有撰写、修改所有或管理权限'],
   [/agencies_name_uniq/, '已经有同名的合作机构'],
+  [/topics_name_uniq/, '已经有同名的主题'],
+  [/patents_topic_id_fkey/, '这个主题已经不存在，请刷新'],
   [/roster_name_uniq/, '名单里已有同名记录'],
   [/violates foreign key constraint/, '还有数据在使用它，不能删除（可以改为停用）'],
   [/row-level security|permission denied/i, '没有权限执行该操作'],
@@ -247,10 +249,10 @@ export function createSupabaseBackend(cfg) {
     save(toSession(await auth('/token?grant_type=password', { body: { email, password } })));
   };
   // 姓名 / 别名登录：交给账号服务解析并验证，网页拿不到用户名
-  async function aliasLogin(login, password) {
+  async function aliasLogin(login, password, aliasOnly = false) {
     let d;
     try {
-      d = await fn('login', { login, password });
+      d = await fn('login', { login, password, ...(aliasOnly ? { alias_only: true } : {}) });
     } catch (e) {
       if (e.message !== '未知操作') throw e;
       return passwordLogin((await fn('resolve', { login })).username, password);   // 账号服务还没更新时的旧流程
@@ -275,7 +277,7 @@ export function createSupabaseBackend(cfg) {
       } catch (e) {
         // 输入的可能是英文 / 拼音别名（如 dr.chen），再按别名试一次
         if (login.includes('@') || e.raw?.error_code === 'over_request_rate_limit' || e.status !== 400) throw e;
-        try { await aliasLogin(login, password); } catch (e2) { throw e2.status === 429 ? e2 : e; }
+        try { await aliasLogin(login, password, true); } catch (e2) { throw e2.status === 429 ? e2 : e; }
       }
     },
 
@@ -314,11 +316,12 @@ export function createSupabaseBackend(cfg) {
       if (reject) { save(null); throw new AuthError(reject); }
 
       const partner = !!who.agency_id;   // 代理机构：只有必要字段，条目和人名走专用接口
-      const [roles, profiles, people, agencies, patents, events, files, roster, settings, marks] = await Promise.all([
+      const [roles, profiles, people, agencies, topics, patents, events, files, roster, settings, marks] = await Promise.all([
         rest('roles?select=*&order=sort_order.asc,created_at.asc'),
         restAll('profiles?select=*&order=created_at.asc,id.asc'),
         partner ? rpc('partner_people') : [],
         partner ? [] : rest('agencies?select=*&order=sort_order.asc,created_at.asc'),
+        partner || !(who.version >= 4) ? [] : rest('topics?select=*&order=sort_order.asc,created_at.asc'),
         partner ? rpc('partner_patents') : restAll('patents?select=*&order=created_at.asc,id.asc'),
         restAll('events?select=*&order=created_at.asc,id.asc'),
         restAll('files?select=*&order=created_at.asc,id.asc'),
@@ -327,7 +330,7 @@ export function createSupabaseBackend(cfg) {
         restAll('notice_marks?select=user_id,patent_id,lane,seen_at&order=user_id.asc,patent_id.asc,lane.asc', (m) => `${m.user_id}:${m.patent_id}:${m.lane}`),
       ]);
       return {
-        who, roles, agencies, patents, roster, settings, marks,
+        who, roles, agencies, topics, patents, roster, settings, marks,
         profiles: [...profiles, ...people].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)),
         events: events.sort(byTimeDesc),
         files: files.reverse(),
@@ -370,9 +373,23 @@ export function createSupabaseBackend(cfg) {
       one(await rest(`agencies?id=eq.${id}`, { method: 'DELETE' }), '删除合作机构');
     },
     // shareFiles：要共享的文件 id 清单（其余设为仅内部），null = 保持现状；shareEvents：true / false / null 同理
-    assignAgency(patentIds, agencyId, { visible = true, shareFiles = null, shareEvents = null } = {}) {
-      return rpc('assign_agency', { pids: patentIds, p_agency: agencyId, p_visible: visible, p_share_files: shareFiles, p_share_events: shareEvents });
+    // shareTeamFiles：批量分配时一次共享课题组传的文件（随备注提交的除外）
+    assignAgency(patentIds, agencyId, { visible = true, shareFiles = null, shareEvents = null, shareTeamFiles = false } = {}) {
+      return rpc('assign_agency', { pids: patentIds, p_agency: agencyId, p_visible: visible, p_share_files: shareFiles, p_share_events: shareEvents,
+        ...(shareTeamFiles ? { p_share_team_files: true } : {}) });
     },
+
+    // ---- 主题 ----
+    async addTopic(row) {
+      return one(await rest('topics', { method: 'POST', body: JSON.stringify(row) }), '新建主题');
+    },
+    async updateTopic(id, patch) {
+      return one(await rest(`topics?id=eq.${id}`, { method: 'PATCH', body: JSON.stringify(patch) }), '修改主题');
+    },
+    async deleteTopic(id) {
+      one(await rest(`topics?id=eq.${id}`, { method: 'DELETE' }), '删除主题');
+    },
+    assignTopic(patentIds, topicId) { return rpc('assign_topic', { pids: patentIds, p_topic: topicId }); },
 
     // ---- 设置 ----
     async setSetting(key, value) {

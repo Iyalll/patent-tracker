@@ -2,8 +2,8 @@
 // 权限规则与 supabase/schema.sql 保持一致；人名、机构名均为虚构
 // config.js 里填好 SUPABASE_URL / SUPABASE_KEY 后会自动切换到真实后端
 
-const DB_KEY = 'pt_demo_db_v4';
-const SES_KEY = 'pt_demo_session_v4';
+const DB_KEY = 'pt_demo_db_v5';
+const SES_KEY = 'pt_demo_session_v5';
 
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36));
 const now = () => new Date().toISOString();
@@ -26,7 +26,7 @@ const DEFAULT_ROLES = [
 ];
 
 function seed() {
-  const [u1, u2, u3, u4, u5, u6, g1, g2] = Array.from({ length: 8 }, uid);
+  const [u1, u2, u3, u4, u5, u6, g1, g2, t1, t2, t3] = Array.from({ length: 11 }, uid);
   const P = (id, name, username, role, sort, o = {}) => ({ id, name, username, role, show_on_board: role !== 'teacher' && role !== 'agency',
     sort_order: sort, agency_id: null, is_active: true, created_at: daysAgo(40), ...o });
   const profiles = [
@@ -40,6 +40,11 @@ function seed() {
     { id: g1, name: '示例代理甲', contact: '周经办 · 演示用联系方式', note: '演示数据', is_active: true, sort_order: 1, created_at: daysAgo(40) },
     { id: g2, name: '示例代理乙', contact: '', note: '用来体验：两家机构互相看不到', is_active: true, sort_order: 2, created_at: daysAgo(12) },
   ];
+  const topics = [
+    { id: t1, name: '装备退化建模与健康预测', description: '围绕维修事件时间不确定、非运行事件等情形，研究训练样本构建、阈值自适应和健康状态继承方法。', color: '#0b5eb2', default_agency_id: g1, sort_order: 1, created_at: daysAgo(35) },
+    { id: t2, name: '故障检索与多模态证据对齐', description: '跨型号、跨文档的故障语义检索，把维修文本、图像和传感器数据对应到同一次维修事件。', color: '#b4690e', default_agency_id: null, sort_order: 2, created_at: daysAgo(34) },
+    { id: t3, name: '检查与维修联合决策', description: '根因不确定时，如何安排检查、维修动作和故障追溯。', color: '#5f3dc4', default_agency_id: g2, sort_order: 3, created_at: daysAgo(33) },
+  ];
   const R = (name, aliases, role, user_id = null, agency_id = null) => ({ id: uid(), name, aliases, role, user_id, agency_id, locked: false, note: '', created_at: daysAgo(40) });
   const roster = [
     R('张三', ['三哥'], 'admin', u1), R('李四', ['小李'], 'student', u2), R('王五', [], 'student', u3),
@@ -47,34 +52,34 @@ function seed() {
     R('赵六', ['小赵', 'zhaoliu'], 'student'),
   ];
   const T = (owner, title, progress, stage, o = {}) => ({
-    id: uid(), title, kind: '发明专利', owner_id: owner, progress, stage, due_date: null, description: '', agency_id: null, agency_visible: true,
+    id: uid(), title, kind: '发明专利', owner_id: owner, progress, stage, due_date: null, description: '', agency_id: null, agency_visible: true, topic_id: null,
     application_no: '', deleted_at: null, deleted_by: null, created_by: owner, created_at: daysAgo(o.age || 20), updated_at: daysAgo(Math.max(1, (o.age || 20) - 12)), ...o,
   });
   const inDays = (n) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
   const patents = [
-    T(u1, '一种基于维修事件时间不确定性的装备退化训练样本构建方法', 100, '交专利中心审核', { age: 30, due_date: inDays(5), description: '航空装备智能运维专项', agency_id: g1 }),
-    T(u1, '一种基于故障语义锚点的跨型号装备故障理解与检索方法', 45, '撰写中', { age: 20, due_date: inDays(18), description: '国家自然基金面上项目' }),
-    T(u1, '一种根因不确定条件下的装备检查与维修联合决策方法', 20, '撰写中', { age: 18 }),
-    T(u1, '一种面向部件流转的装备健康状态迁移与一致性校验方法', 0, '撰写中', { age: 15 }),
-    T(u2, '一种非运行事件后装备健康预测模型的适用性判定方法', 60, '导师审核', { age: 22, due_date: inDays(3), description: '重点研发子课题' }),
-    T(u2, '一种基于检查反馈的装备告警事件级阈值自适应方法', 10, '撰写中', { age: 14 }),
+    T(u1, '一种基于维修事件时间不确定性的装备退化训练样本构建方法', 100, '交专利中心审核', { age: 30, due_date: inDays(5), description: '航空装备智能运维专项', agency_id: g1, topic_id: t1 }),
+    T(u1, '一种基于故障语义锚点的跨型号装备故障理解与检索方法', 45, '撰写中', { age: 20, due_date: inDays(18), description: '国家自然基金面上项目', topic_id: t2 }),
+    T(u1, '一种根因不确定条件下的装备检查与维修联合决策方法', 20, '撰写中', { age: 18, topic_id: t3 }),
+    T(u1, '一种面向部件流转的装备健康状态迁移与一致性校验方法', 0, '撰写中', { age: 15, topic_id: t1 }),
+    T(u2, '一种非运行事件后装备健康预测模型的适用性判定方法', 60, '导师审核', { age: 22, due_date: inDays(3), description: '重点研发子课题', topic_id: t1 }),
+    T(u2, '一种基于检查反馈的装备告警事件级阈值自适应方法', 10, '撰写中', { age: 14, topic_id: t1 }),
     T(u2, '设备维护跨文档条件检索系统', 100, '已授权/登记', { kind: '软件著作权', age: 60, description: '已完成软著登记', application_no: '示例登记号 0001' }),
-    T(u3, '一种面向航空发动机维修事件的异步多模态证据对齐与检索方法', 100, '返回修改', { age: 32, due_date: dateAgo(3), description: '航空发动机 PHM 项目', agency_id: g1 }),
-    T(u3, '一种基于发动机构型与维修文档适用性约束的多模态检索方法', 35, '撰写中', { age: 19 }),
-    T(u3, '一种基于诊断不确定性与检查信息增益的航空发动机故障追溯方法', 100, 'OA 答辩', { age: 90, due_date: inDays(12), agency_id: g1, application_no: '示例申请号 0002' }),
-    T(u3, '一种考虑故障不确定性与维修恢复效果的航空发动机维修动作联合优化方法', 100, '交专利中心审核', { age: 25, agency_id: g2 }),
+    T(u3, '一种面向航空发动机维修事件的异步多模态证据对齐与检索方法', 100, '返回修改', { age: 32, due_date: dateAgo(3), description: '航空发动机 PHM 项目', agency_id: g1, topic_id: t2 }),
+    T(u3, '一种基于发动机构型与维修文档适用性约束的多模态检索方法', 35, '撰写中', { age: 19, topic_id: t2 }),
+    T(u3, '一种基于诊断不确定性与检查信息增益的航空发动机故障追溯方法', 100, 'OA 答辩', { age: 90, due_date: inDays(12), agency_id: g1, topic_id: t3, application_no: '示例申请号 0002' }),
+    T(u3, '一种考虑故障不确定性与维修恢复效果的航空发动机维修动作联合优化方法', 100, '交专利中心审核', { age: 25, agency_id: g2, topic_id: t3 }),
     T(u3, '一种基于部件谱系与构型变更的航空发动机健康状态继承方法', 0, '暂停', { age: 25 }),
   ];
   const E = (p, kind, content, d, author, o = {}) => ({
     id: uid(), patent_id: p.id, kind, content, happened_on: dateAgo(d), author_id: author, created_at: daysAgo(d), agency_id: null, author_name: null,
-    visibility: p.agency_id && !['advisor', 'note'].includes(kind) ? 'shared' : 'internal', reply_to: [], suggest: null, ...o,
+    visibility: p.agency_id && kind !== 'note' ? 'shared' : 'internal', reply_to: [], suggest: null, ...o,
   });
   const A1 = { agency_id: g1, visibility: 'shared' };
   const fb = E(patents[7], 'feedback', '技术交底检索：权利要求 2–4 与对比文件 D1 重合度较高，需要修改后重新提交。', 3, u5, { ...A1, suggest: { stage: '返回修改', due_date: inDays(4) } });
   const events = [
     E(patents[0], 'submit', '交底书 v3 + 说明书初稿提交专利中心', 13, u1),
     E(patents[0], 'feedback', '技术交底检索：与现有退化建模方法的区别需进一步说明，建议在权利要求 1 中突出时间不确定性的处理步骤。', 5, u5, A1),
-    E(patents[0], 'advisor', '阈值的具体取值先不要写进说明书，等论文录用后再定。', 4, u4),
+    E(patents[0], 'advisor', '阈值的具体取值先不要写进说明书，等论文录用后再定。', 4, u4, { visibility: 'internal' }),
     E(patents[4], 'advisor', '实施例部分再补一组对比实验，第 3 节公式符号与正文统一。', 2, u4),
     E(patents[6], 'submit', '软著申请材料（源代码 + 说明书）提交', 40, u2),
     E(patents[7], 'submit', '说明书 + 权利要求书提交', 14, u3),
@@ -85,13 +90,13 @@ function seed() {
     E(patents[1], 'submit', '交底书初稿提交，请老师先看一下整体思路。', 0, u1),
   ];
   patents[7].updated_at = daysAgo(1);
-  return { roles: DEFAULT_ROLES, agencies, profiles, accounts, roster, settings: [{ key: 'register_code', value: '' }], patents, events, files: [], marks: [] };
+  return { roles: DEFAULT_ROLES, agencies, topics, profiles, accounts, roster, settings: [{ key: 'register_code', value: '' }], patents, events, files: [], marks: [] };
 }
 
 function load() {
   try {
     const d = JSON.parse(localStorage.getItem(DB_KEY));
-    if (d && d.profiles && d.agencies) return d;
+    if (d && d.profiles && d.topics) return d;
   } catch { /* ignore */ }
   const d = seed();
   localStorage.setItem(DB_KEY, JSON.stringify(d));
@@ -137,7 +142,7 @@ export function createDemoBackend(cfg = {}) {
   const needManager = () => { if (!managerLeft()) throw new Error('至少需要保留一位在用的、拥有「管理」权限的成员'); };
   const findRoster = (name) => db.roster.filter((r) => norm(r.name) === norm(name) || r.aliases.some((a) => norm(a) === norm(name)));
 
-  const defaultVisibility = (p, kind) => (myAgency() ? 'shared' : ['advisor', 'note'].includes(kind) ? 'internal' : p.agency_id && p.agency_visible ? 'shared' : 'internal');
+  const defaultVisibility = (p, kind) => (myAgency() ? 'shared' : kind === 'note' ? 'internal' : p.agency_id && p.agency_visible ? 'shared' : 'internal');
   const sysEvent = (p, kind, content, visibility) => db.events.push({ id: uid(), patent_id: p.id, kind, content, happened_on: dateAgo(0),
     author_id: session?.userId || null, author_name: null, created_at: now(), agency_id: null, visibility: visibility || defaultVisibility(p, kind), reply_to: [], suggest: null });
 
@@ -152,7 +157,16 @@ export function createDemoBackend(cfg = {}) {
       const hit = [r.name, ...r.aliases].find((k) => seen.has(norm(k)));
       if (hit) throw new Error(`「${hit}」已经是名单里「${r.name}」的姓名或别名`);
     }
+    const taken = db.profiles.find((p) => p.id !== row.user_id && seen.has(norm(p.name)));
+    if (taken) throw new Error(`「${taken.name}」已经是另一位成员的显示名`);
   }
+  const checkTopic = (t) => {
+    t.name = String(t.name).trim();
+    if (!t.name) throw new Error('主题名称不能为空');
+    if (db.topics.some((x) => x.id !== t.id && norm(x.name) === norm(t.name))) throw new Error('已经有同名的主题');
+    return t;
+  };
+  const needTopic = (id) => { if (id && !db.topics.some((t) => t.id === id)) throw new Error('这个主题已经不存在，请刷新'); };
   const nameTaken = (name, id) => db.profiles.some((p) => p.id !== id && norm(p.name) === norm(name))
     || db.roster.some((r) => r.user_id !== id && [r.name, ...r.aliases].some((k) => norm(k) === norm(name)));
 
@@ -210,7 +224,7 @@ export function createDemoBackend(cfg = {}) {
       persist(); return delay();
     },
 
-    async registrationInfo() { return delay({ code_required: !!db.settings.find((s) => s.key === 'register_code')?.value, version: 3 }); },
+    async registrationInfo() { return delay({ code_required: !!db.settings.find((s) => s.key === 'register_code')?.value, version: 4 }); },
 
     async checkName(name, code = '') {
       const need = db.settings.find((s) => s.key === 'register_code')?.value;
@@ -271,11 +285,12 @@ export function createDemoBackend(cfg = {}) {
       const known = new Set([...patents.map((p) => p.owner_id), ...events.map((e) => e.author_id), ...files.map((f) => f.uploaded_by)]);
       const profiles = [...db.profiles].sort((a, b) => a.sort_order - b.sort_order);
       return delay(clone({
-        who: { version: 3, exists: true, session: true, is_active: true, can_manage: mgr, agency_id: mine, agency_name: agencyOf(mine)?.name || null },
+        who: { version: 4, exists: true, session: true, is_active: true, can_manage: mgr, agency_id: mine, agency_name: agencyOf(mine)?.name || null },
         roles: [...db.roles].sort((a, b) => a.sort_order - b.sort_order).filter((r) => !mine || r.key === 'agency'),
         agencies: mine ? [] : db.agencies,
+        topics: mine ? [] : [...db.topics].sort((a, b) => a.sort_order - b.sort_order || a.created_at.localeCompare(b.created_at)),
         profiles: mine ? [...profiles.filter((p) => p.agency_id === mine), ...profiles.filter((p) => !p.agency_id && known.has(p.id)).map(({ id, name }) => ({ id, name }))] : profiles,
-        patents: mine ? patents.map(({ description, created_by, deleted_at, deleted_by, ...p }) => p) : patents,
+        patents: mine ? patents.map(({ description, created_by, deleted_at, deleted_by, topic_id, ...p }) => p) : patents,
         events, files,
         roster: mgr ? db.roster : [],
         settings: mgr ? db.settings : [],
@@ -357,9 +372,12 @@ export function createDemoBackend(cfg = {}) {
     async deleteAgency(id) {
       if (!perm('manage')) deny();
       if ([db.profiles, db.patents, db.events, db.files, db.roster].some((l) => l.some((x) => x.agency_id === id))) throw new Error('还有数据在使用它，不能删除（可以改为停用）');
-      return atomic(() => { db.agencies = db.agencies.filter((a) => a.id !== id); });
+      return atomic(() => {
+        db.agencies = db.agencies.filter((a) => a.id !== id);
+        db.topics.forEach((t) => { if (t.default_agency_id === id) t.default_agency_id = null; });
+      });
     },
-    async assignAgency(patentIds, agencyId, { visible = true, shareFiles = null, shareEvents = null } = {}) {
+    async assignAgency(patentIds, agencyId, { visible = true, shareFiles = null, shareEvents = null, shareTeamFiles = false } = {}) {
       if (!perm('manage') && !perm('edit_all')) deny('只有管理员可以分配合作机构');
       if (agencyId && !agencyOf(agencyId)?.is_active) throw new Error('合作机构不存在或已停用');
       return atomic(() => {
@@ -371,9 +389,39 @@ export function createDemoBackend(cfg = {}) {
           } else if (agencyId && p.agency_visible !== visible) sysEvent(p, 'assign', `${visible ? '已开放给 ' : '暂停开放给 '}${agencyOf(agencyId).name}`, 'internal');
           Object.assign(p, { agency_id: agencyId, agency_visible: visible });
           if (agencyId && shareFiles) own(db.files).forEach((f) => { f.visibility = shareFiles.includes(f.id) ? 'shared' : 'internal'; });
-          if (agencyId && shareEvents !== null) own(db.events).forEach((e) => { e.visibility = shareEvents && ['submit', 'revise', 'feedback'].includes(e.kind) ? 'shared' : 'internal'; });
+          else if (agencyId && shareTeamFiles) own(db.files).forEach((f) => { if (db.events.find((e) => e.id === f.event_id)?.kind !== 'note') f.visibility = 'shared'; });
+          if (agencyId && shareEvents !== null) own(db.events).forEach((e) => { e.visibility = shareEvents && ['submit', 'revise', 'advisor', 'feedback'].includes(e.kind) ? 'shared' : 'internal'; });
         }
         return patentIds.length;
+      });
+    },
+
+    // ---- 主题 ----
+    async addTopic(row) {
+      if (!perm('manage')) deny();
+      return atomic(() => {
+        const t = { id: uid(), description: '', color: '#0b5eb2', default_agency_id: null, sort_order: db.topics.length + 1, created_at: now(), ...row };
+        checkTopic(t); db.topics.push(t); return t;
+      });
+    },
+    async updateTopic(id, patch) {
+      if (!perm('manage')) deny();
+      return atomic(() => checkTopic(Object.assign(db.topics.find((t) => t.id === id), patch)));
+    },
+    async deleteTopic(id) {
+      if (!perm('manage')) deny();
+      return atomic(() => {
+        db.topics = db.topics.filter((t) => t.id !== id);
+        db.patents.forEach((p) => { if (p.topic_id === id) p.topic_id = null; });
+      });
+    },
+    async assignTopic(patentIds, topicId) {
+      if (!perm('manage') && !perm('edit_all')) deny('只有管理员可以批量归类');
+      needTopic(topicId);
+      return atomic(() => {
+        const list = db.patents.filter((p) => patentIds.includes(p.id) && !p.deleted_at && p.topic_id !== topicId);
+        list.forEach((p) => { p.topic_id = topicId; });
+        return list.length;
       });
     },
 
@@ -445,8 +493,9 @@ export function createDemoBackend(cfg = {}) {
       if (!(perm('edit_all') || (perm('own') && data.owner_id === session.userId))) deny();
       if (data.agency_id && !perm('manage') && !perm('edit_all')) deny('合作机构由管理员分配');
       if (!validOwner(data.owner_id)) throw new Error('撰写人必须是在用的课题组成员');
+      needTopic(data.topic_id);
       return atomic(() => {
-        const p = { id: uid(), description: '', due_date: null, progress: 0, stage: cfg.STAGES?.[0]?.name || '撰写中', kind: '发明专利', agency_id: null, agency_visible: true,
+        const p = { id: uid(), description: '', topic_id: null, due_date: null, progress: 0, stage: cfg.STAGES?.[0]?.name || '撰写中', kind: '发明专利', agency_id: null, agency_visible: true,
           application_no: '', deleted_at: null, deleted_by: null, ...data, created_by: session.userId, created_at: now(), updated_at: now() };
         db.patents.push(p); return p;
       });
@@ -455,7 +504,8 @@ export function createDemoBackend(cfg = {}) {
       const p = pat(id);
       if (!canWrite(p)) deny();
       if ('agency_id' in patch && patch.agency_id !== p.agency_id) deny('合作机构由管理员分配');
-      const next = pick(patch, ['title', 'kind', 'owner_id', 'progress', 'stage', 'due_date', 'description', 'application_no', 'agency_visible']);
+      const next = pick(patch, ['title', 'kind', 'owner_id', 'progress', 'stage', 'due_date', 'description', 'application_no', 'agency_visible', 'topic_id']);
+      needTopic(next.topic_id);
       if (next.owner_id && next.owner_id !== p.owner_id) {
         if (!perm('edit_all')) deny('只有管理员可以更换撰写人');
         if (!validOwner(next.owner_id)) throw new Error('撰写人必须是在用的课题组成员');
@@ -464,7 +514,7 @@ export function createDemoBackend(cfg = {}) {
         if (next.owner_id && next.owner_id !== p.owner_id) changeOwner(p, next.owner_id);
         if (next.stage && next.stage !== p.stage) sysEvent(p, 'stage', `${p.stage} → ${next.stage}`);
         if (p.agency_id && 'agency_visible' in next && next.agency_visible !== p.agency_visible) sysEvent(p, 'assign', `${next.agency_visible ? '已开放给 ' : '暂停开放给 '}${agencyOf(p.agency_id).name}`, 'internal');
-        Object.assign(p, next, { updated_at: now() });
+        Object.assign(p, next, Object.keys(next).some((k) => k !== 'topic_id' && k !== 'agency_visible') ? { updated_at: now() } : {});
       });
     },
     async trashPatent(id) {
