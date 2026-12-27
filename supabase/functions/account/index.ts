@@ -1,11 +1,11 @@
 // =====================================================================
-//  Supabase Edge Function: account（v4）
+//  Supabase Edge Function: account（v5）
 //  负责所有「需要管理员密钥」的账号操作（密钥只存在 Supabase 服务器上，不会出现在网页里）：
 //    info       （公开）是否需要注册码、服务版本
 //    check      （公开）姓名 / 别名能不能注册；设了注册码时必须先给对注册码才回答，防止外人试出名单
 //    register   （公开）名单内的课题组成员自助注册：姓名 + 用户名 + 密码（+ 注册码）
 //    login      （公开）用姓名 / 别名登录：解析和验证都在服务端完成，不对外返回用户名
-//    create     （管理员）直接创建账号，姓名不在名单中会自动加入名单；代理机构的账号只能走这里
+//    create     （管理员；主题负责人限给自己建的机构开账号）直接创建账号，姓名不在名单中会自动加入名单；代理机构的账号只能走这里
 //    reset      （管理员）重置某个成员的密码，并踢出该账号已有的登录
 //
 //  部署：Supabase 控制台 → Edge Functions → account → Code，用本文件全部内容替换 → Deploy
@@ -19,7 +19,7 @@
 //    ALLOWED_ORIGINS   只允许哪些网站调用，多个用逗号分隔，例如 https://xxx.github.io（不带结尾斜杠和路径）
 // =====================================================================
 
-const VERSION = 4;
+const VERSION = 5;
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? Deno.env.get('SERVICE_ROLE_KEY') ?? '';
 const EMAIL_DOMAIN = Deno.env.get('EMAIL_DOMAIN') ?? 'team.local';
@@ -129,8 +129,9 @@ async function registerCode(): Promise<string> {
   return String(rows?.[0]?.value ?? '').trim();
 }
 
-// 用调用者自己的令牌去问数据库「我是谁」：停用、被踢出、没有管理权限的一律不通过
-async function requireManager(req: Request) {
+// 用调用者自己的令牌去问数据库「我是谁」：停用、被踢出、没有管理权限的一律不通过。
+// 给了 agency 时，主题负责人也可能有权限（只限自己建的机构），由数据库的 can_open_account 判断。返回是不是管理员
+async function requireManager(req: Request, agency: string | null = null, target: string | null = null): Promise<boolean> {
   const token = (req.headers.get('Authorization') ?? '').replace(/^Bearer\s+/i, '');
   if (!token || token.startsWith('sb_')) throw new Fail('请先登录', 401);
   let me: any;
@@ -141,7 +142,10 @@ async function requireManager(req: Request) {
     if ((e as Fail).status === 404) throw new Fail('数据库还是旧版，请先在 Supabase 的 SQL Editor 运行最新的 schema.sql', 409);
     throw e;
   }
-  if (!me?.can_manage) throw new Fail('只有管理员可以执行此操作', 403);
+  if (me?.can_manage) return true;
+  if (me?.is_active && agency && UUID_RE.test(agency)
+      && await rpc('can_open_account', { p_agency: agency, p_target: target }, { Authorization: `Bearer ${token}` })) return false;
+  throw new Fail(agency ? '只能给自己建的机构开账号、重置密码；这家机构如果还接了别的主题，请联系管理员' : '只有管理员可以执行此操作', 403);
 }
 
 function checkUsername(username: string) {
@@ -247,24 +251,25 @@ async function handle(req: Request, body: any) {
   }
 
   if (action === 'reset') {
-    await requireManager(req);
-    checkPassword(body.password);
     const uid = String(body.user_id ?? '');
     if (!UUID_RE.test(uid)) throw new Fail('无效的 user_id');
+    const target = await call(`/rest/v1/profiles?select=agency_id&id=eq.${uid}`).catch(() => null);   // 旧库没有这一列，让下面去提示先升级
+    await requireManager(req, target?.[0]?.agency_id ?? null, uid);
+    checkPassword(body.password);
     await call(`/auth/v1/admin/users/${uid}`, { method: 'PUT', body: JSON.stringify({ password: body.password }) });
     await rpc('revoke_user_sessions', { target: uid }).catch(() => {});   // 改密码时 Supabase 自己也会踢出旧登录，这里只是双保险
     return { ok: true };
   }
 
   if (action === 'create') {
-    await requireManager(req);
+    const agencyId = body.agency_id ? String(body.agency_id) : null;
+    const isManager = await requireManager(req, agencyId);
     const name = String(body.name ?? '').trim();
     if (!name) throw new Fail('请填写姓名');
     const username = norm(body.username);
     checkUsername(username);
     checkPassword(body.password);
 
-    const agencyId = body.agency_id ? String(body.agency_id) : null;
     const role = agencyId ? 'agency' : String(body.role ?? 'student');
     if (!agencyId && role === 'agency') throw new Fail('请选择归属的合作机构');
     if (agencyId) {
@@ -277,13 +282,15 @@ async function handle(req: Request, body: any) {
     const aliases: string[] = Array.isArray(body.aliases) ? body.aliases.map((a: unknown) => String(a).trim()).filter(Boolean) : [];
 
     let hits: Roster[];
-    if (body.roster_id && UUID_RE.test(String(body.roster_id))) {
+    if (isManager && body.roster_id && UUID_RE.test(String(body.roster_id))) {
       hits = await call(`/rest/v1/roster?select=${ROSTER_COLS}&id=eq.${body.roster_id}`);
       if (!hits.length) throw new Fail('这条名单记录已经不存在，请刷新');
     } else hits = await findRoster(name);
     if (hits.length > 1) throw new Fail('这个姓名匹配到多条名单记录，请先在名单里处理');
     const prev = hits[0];
     if (prev?.user_id) throw new Fail('这个姓名已经有账号了');
+    // 负责人不能借建号改动名单里已有的人（比如把还没注册的同学变成机构账号）
+    if (prev && !isManager && prev.agency_id !== agencyId) throw new Fail('这个姓名已经在名单里，请换一个或联系管理员');
 
     // 名单里已有这个人：更新身份、并入新填的别名、解除锁定；没有则新增。建号失败时恢复原状
     let entry: Roster;

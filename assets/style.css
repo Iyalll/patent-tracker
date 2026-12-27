@@ -880,9 +880,30 @@ div.mc-link:hover .mc-name { color: var(--navy); }
 .empty-page b { font-size: 17px; color: var(--navy); }
 .empty-page p { margin: 8px auto; max-width: 560px; }
 .empty-page .btn { margin-top: 10px; }
-.member-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px 12px; max-height: 190px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.member-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px 18px; max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
 .member-picks .check > span { display: block; }
 .member-picks i { font-style: normal; font-size: 12px; color: var(--muted); }
+.mp-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.mp-row select { width: auto; min-width: 92px; padding: 3px 8px; font-size: 13px; }
+.rq-card { padding: 16px 20px; margin-bottom: 16px; }
+.rq-row { display: flex; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--line-2); }
+.rq-main { flex: 1; min-width: 0; font-size: 13.5px; line-height: 1.7; overflow-wrap: anywhere; }
+.rq-main .small { display: block; }
+.bell-reqs { padding: 0 14px; }
+.bell-reqs .rq-row:first-child { border-top: 0; }
+.person-chip i { font-style: normal; font-size: 11.5px; color: #8a5a00; background: #fbf1dc; border-radius: 5px; padding: 0 5px; }
+.new-org { align-self: flex-start; padding: 2px 0; font-size: 12.5px; }
+.guide { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 12px; }
+.guide li::marker { color: var(--accent); font-weight: 650; }
+.guide b { display: block; color: var(--navy); }
+.guide span { color: var(--text-2); line-height: 1.7; }
+.guide + * { margin-top: 16px; }
+.ag-acc div { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.guide-h { margin: 18px 0 10px; font-size: 14px; color: var(--navy); }
+.login-help p { margin: 12px 0 0; line-height: 1.7; }
+.help-list { margin: 14px 0 0; padding-left: 20px; line-height: 1.7; }
+.help-list li + li { margin-top: 6px; }
+.login-help .modal-actions { margin-top: 18px; }
 .field-tip { font-style: normal; font-size: 12px; color: var(--muted); line-height: 1.6; }
 .topic-intro { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 20px 24px; margin-bottom: 16px; }
 .topic-tag { --tc: #0b5eb2; display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; font-size: 12px; line-height: 20px; color: var(--text-2); }

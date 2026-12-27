@@ -1,5 +1,5 @@
 -- =====================================================================
---  专利进度看板 · Supabase 数据库初始化 / 升级脚本（v5：按主题限定可见范围 + 多代理机构隔离）
+--  专利进度看板 · Supabase 数据库初始化 / 升级脚本（v6：主题负责人与申请 + 按主题限定可见范围 + 多代理机构隔离）
 --  用法：Supabase 控制台 → SQL Editor → New query → 粘贴全部 → Run
 --  可重复执行：新项目直接建表；旧版本会自动迁移，不会清空数据
 --
@@ -10,6 +10,9 @@
 --                                  只能提意见 / 备注 / 传文件，不能改条目；看不到主题
 --    课题组成员：管理员、老师（有「可审核」「可修改所有」「管理」之一）看全部；
 --                其他人只看得到自己的条目，以及自己所在主题里的条目（只读，可下载文件）
+--    主题负责人（某个主题的成员里标了 is_lead 的人）：只管自己负责的主题——改名称说明、增减成员、分配机构，
+--                也能新建合作机构并给它开账号；看不到其他主题，不能改别人的条目，不能管课题组账号
+--    新建主题、加入主题：成员提申请（topic_requests），管理员通过；加入某个主题的申请，它的负责人也能处理
 --    主题和主题成员由管理员定；撰写人只能把自己的条目归到已加入的主题，防止自己挂一篇进去就看到整个主题
 --    账号停用、机构停用、会话被踢出  旧令牌立即什么都读不到
 -- =====================================================================
@@ -29,7 +32,7 @@ begin
   for r in
     select schemaname, tablename, policyname from pg_policies
     where (schemaname = 'public' and tablename in
-            ('roles','agencies','topics','topic_members','profiles','roster','app_settings','patents','events','files','notice_marks'))
+            ('roles','agencies','topics','topic_members','topic_requests','profiles','roster','app_settings','patents','events','files','notice_marks'))
        or (schemaname = 'storage' and tablename = 'objects'
             and (coalesce(qual, '') || coalesce(with_check, '')) like '%patent-files%')
   loop
@@ -42,7 +45,7 @@ begin
     where not t.tgisinternal and n.nspname = 'public'
       and t.tgname in ('guard_profile_update','profiles_keep_manager','roles_keep_manager','patents_touch',
                        'guard_event_update','guard_file_update',
-                       'pt_guard','pt_touch','pt_log_stage','pt_agency_changed','pt_owner_changed','pt_keep_manager','pt_keep_name','pt_join_topic')
+                       'pt_guard','pt_roster_sync','pt_touch','pt_log_stage','pt_agency_changed','pt_owner_changed','pt_keep_manager','pt_keep_name','pt_join_topic')
   loop
     execute format('drop trigger %I on public.%I', r.tgname, r.relname);
   end loop;
@@ -52,7 +55,8 @@ begin
     'public.guard_profile_update()', 'public.guard_event_update()', 'public.guard_file_update()',
     'public.ensure_manager_exists()', 'public.touch_updated_at()',
     'public.mark_seen(uuid[])', 'public.delete_member(uuid,uuid)',
-    'public.assign_agency(uuid[],uuid,boolean,uuid[],boolean)', 'public.resolve_login(text)']   -- 这两个加了参数，旧的不删会重名
+    'public.assign_agency(uuid[],uuid,boolean,uuid[],boolean)', 'public.resolve_login(text)',
+    'public.set_topic_members(uuid,uuid[])']   -- 这几个加了参数，旧的不删会重名
   loop
     begin
       execute 'drop function if exists ' || f;
@@ -78,12 +82,12 @@ create table if not exists public.roles (
 
 insert into public.roles (key, label, description, can_own, can_comment, can_edit_all, can_manage, on_board, sort_order) values
   ('student', '学生',        '撰写自己的条目、上报进度；同主题的条目只读，看不到其他主题的条目', true,  false, false, false, true,  1),
-  ('teacher', '老师 / 导师', '对所有条目提出批注和意见；不能修改或删除别人的条目',               false, true,  false, false, false, 2),
   ('admin',   '管理员',      '管理账号、名单、合作机构、角色；可修改所有条目',                   true,  true,  true,  true,  true,  3),
   ('agency',  '代理机构',    '只能看到交给本机构的条目，可提意见、传文件；看不到其他条目和人员', false, true,  false, false, false, 9)
 on conflict (key) do nothing;
 
 -- 旧版把导师和专利中心混在同一个角色里，现在拆开（只改没被手动改过的默认名称）
+-- （全新安装不再有「老师」角色，老师直接用管理员；旧库里的保留，管理员把账号改完后可以在网页上删掉，重跑脚本不会再加回来）
 update public.roles set label = '老师 / 导师', description = '对所有条目提出批注和意见；不能修改或删除别人的条目'
 where key = 'teacher' and label = '老师 / 专利中心';
 
@@ -107,6 +111,7 @@ create table if not exists public.agencies (
   sort_order int not null default 0,
   created_at timestamptz not null default now()
 );
+alter table public.agencies add column if not exists created_by uuid;   -- 谁建的：主题负责人只能改自己建的机构
 create unique index if not exists agencies_name_uniq on public.agencies (lower(btrim(name)));
 
 -- ---------- 2b. 研究主题（一组相关条目，仅课题组内部可见） ----------
@@ -179,6 +184,12 @@ where not exists (select 1 from public.roster r where r.user_id = p.id)
   and not exists (select 1 from public.roster r where lower(r.name) = lower(p.name))
 on conflict do nothing;
 
+-- 已注册的人，名单里的身份以账号为准（以前在「账号」里改身份时，名单没有跟着变）
+update public.roster r set role = p.role, agency_id = p.agency_id
+from public.profiles p
+where p.id = r.user_id and (r.role, r.agency_id) is distinct from (p.role, p.agency_id)
+  and (p.role = 'agency') = (p.agency_id is not null);
+
 -- ---------- 5. 站点设置（注册码等） ----------
 create table if not exists public.app_settings (
   key        text primary key,
@@ -220,6 +231,28 @@ create table if not exists public.topic_members (
   by_item  boolean not null default false,   -- 因为有条目而自动加入的；条目被管理员移走后自动退出
   primary key (topic_id, user_id)
 );
+alter table public.topic_members add column if not exists is_lead boolean not null default false;   -- 主题负责人
+alter table public.agencies drop constraint if exists agencies_created_by_fkey;
+alter table public.agencies add constraint agencies_created_by_fkey foreign key (created_by) references public.profiles(id) on delete set null;
+
+-- 申请：join 加入主题 / create 新建主题（通过后申请人就是负责人）
+create table if not exists public.topic_requests (
+  id          uuid primary key default gen_random_uuid(),
+  kind        text not null check (kind in ('join', 'create')),
+  user_id     uuid not null references public.profiles(id) on delete cascade,
+  topic_id    uuid references public.topics(id) on delete cascade,     -- 新建类申请通过后，记下建好的主题
+  name        text not null default '',
+  description text not null default '',
+  reason      text not null default '',
+  status      text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
+  reply       text not null default '',
+  decided_by  uuid references public.profiles(id) on delete set null,
+  decided_at  timestamptz,
+  seen_at     timestamptz,                                             -- 申请人看过结果的时间
+  created_at  timestamptz not null default now()
+);
+create unique index if not exists topic_requests_join_uniq on public.topic_requests (user_id, topic_id) where kind = 'join' and status = 'pending';
+create index if not exists topic_requests_status_idx on public.topic_requests(status);
 create index if not exists topic_members_user_idx on public.topic_members(user_id);
 insert into public.topic_members (topic_id, user_id, by_item)
 select distinct p.topic_id, p.owner_id, true from public.patents p
@@ -420,6 +453,14 @@ as $$
   select m.topic_id from public.topic_members m where m.user_id = auth.uid() and private.is_internal();
 $$;
 
+-- 我负责的主题
+create or replace function private.my_leads()
+returns setof uuid
+language sql stable security definer set search_path = ''
+as $$
+  select m.topic_id from public.topic_members m where m.user_id = auth.uid() and m.is_lead and private.is_internal();
+$$;
+
 create or replace function private.can_read_patent(pid uuid)
 returns boolean
 language sql stable security definer set search_path = ''
@@ -585,6 +626,20 @@ $$;
 create trigger pt_guard before update on public.profiles
   for each row execute function private.guard_profile();
 
+-- 在「账号」里改了身份，名单里的那一行跟着改（否则换下来的角色会一直被名单占着，删不掉）
+create or replace function private.sync_roster_role()
+returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  update public.roster set role = new.role, agency_id = new.agency_id
+  where user_id = new.id and (role, agency_id) is distinct from (new.role, new.agency_id);
+  return null;
+end;
+$$;
+create trigger pt_roster_sync after update of role, agency_id on public.profiles
+  for each row execute function private.sync_roster_role();
+
 -- 账号被删除前，把姓名留在 TA 写过的记录和文件上，意见不会变成“无名氏”
 create or replace function private.keep_name()
 returns trigger
@@ -736,6 +791,45 @@ $$;
 create trigger pt_touch before update of title, kind, owner_id, progress, stage, due_date, description, application_no on public.patents
   for each row execute function private.touch_updated_at();
 
+-- 主题负责人能改主题的名称、说明、颜色、意向机构，不能动排序
+create or replace function private.guard_topic()
+returns trigger
+language plpgsql set search_path = ''
+as $$
+begin
+  if current_user <> 'authenticated' or private.perm('manage') then return new; end if;
+  if new.id is distinct from old.id or new.created_at is distinct from old.created_at or new.sort_order is distinct from old.sort_order then
+    raise exception '只有管理员可以调整主题排序';
+  end if;
+  return new;
+end;
+$$;
+create trigger pt_guard before update on public.topics for each row execute function private.guard_topic();
+
+-- 合作机构：创建人由服务器记录；负责人能改自己建的机构的名称和联系方式，停用、排序仍归管理员
+create or replace function private.guard_agency()
+returns trigger
+language plpgsql set search_path = ''
+as $$
+begin
+  if current_user <> 'authenticated' then return new; end if;
+  if tg_op = 'INSERT' then
+    new.created_by := auth.uid();
+    new.created_at := now();
+    if not private.perm('manage') then new.is_active := true; end if;
+    return new;
+  end if;
+  if new.id is distinct from old.id or new.created_by is distinct from old.created_by or new.created_at is distinct from old.created_at then
+    raise exception '不能修改创建人和创建时间';
+  end if;
+  if not private.perm('manage') and (new.is_active is distinct from old.is_active or new.sort_order is distinct from old.sort_order) then
+    raise exception '只有管理员可以停用合作机构';
+  end if;
+  return new;
+end;
+$$;
+create trigger pt_guard before insert or update on public.agencies for each row execute function private.guard_agency();
+
 -- 归到主题的条目，撰写人自动成为主题成员；管理员把条目移走（或换撰写人）后，只因为这篇才加入的人自动退出。
 -- 撰写人自己移动条目时不退出，否则移错了就再也选不回来
 create or replace function private.join_topic()
@@ -748,7 +842,7 @@ begin
        and new.deleted_at is not distinct from old.deleted_at then return null; end if;
     if old.topic_id is not null and (private.perm('manage') or private.perm('edit_all')) then
       delete from public.topic_members m
-      where m.topic_id = old.topic_id and m.user_id = old.owner_id and m.by_item
+      where m.topic_id = old.topic_id and m.user_id = old.owner_id and m.by_item and not m.is_lead
         and not exists (select 1 from public.patents p
                         where p.topic_id = old.topic_id and p.owner_id = old.owner_id and p.deleted_at is null);
     end if;
@@ -1003,10 +1097,10 @@ on conflict (id) do nothing;
 -- =====================================================================
 --  行级权限（RLS）
 -- =====================================================================
-revoke all on public.roles, public.agencies, public.topics, public.topic_members, public.profiles, public.roster, public.app_settings,
+revoke all on public.roles, public.agencies, public.topics, public.topic_members, public.topic_requests, public.profiles, public.roster, public.app_settings,
               public.patents, public.events, public.files, public.notice_marks from anon, authenticated;
 -- 新版 Supabase 对新建的表不再默认授权，登录用户和账号服务（service_role）都要显式授予
-grant select, insert, update, delete on public.roles, public.agencies, public.topics, public.topic_members, public.profiles, public.roster, public.app_settings,
+grant select, insert, update, delete on public.roles, public.agencies, public.topics, public.topic_members, public.topic_requests, public.profiles, public.roster, public.app_settings,
               public.patents, public.events, public.files, public.notice_marks to authenticated, service_role;
 grant usage on schema public to authenticated, service_role;
 
@@ -1014,6 +1108,7 @@ alter table public.roles        enable row level security;
 alter table public.agencies     enable row level security;
 alter table public.topics       enable row level security;
 alter table public.topic_members enable row level security;
+alter table public.topic_requests enable row level security;
 alter table public.profiles     enable row level security;
 alter table public.roster       enable row level security;
 alter table public.app_settings enable row level security;
@@ -1036,11 +1131,26 @@ create policy agencies_select on public.agencies for select to authenticated
 create policy agencies_write on public.agencies for all to authenticated
   using ((select private.perm('manage'))) with check ((select private.perm('manage')));
 
--- 主题：名称和说明课题组都能读；只有管理员能建、改、删
+-- 主题负责人可以新建机构，并修改自己建的
+create policy agencies_lead_insert on public.agencies for insert to authenticated
+  with check (created_by = (select auth.uid()) and exists (select private.my_leads()));
+create policy agencies_lead_update on public.agencies for update to authenticated
+  using (created_by = (select auth.uid()) and exists (select private.my_leads()))
+  with check (created_by = (select auth.uid()) and exists (select private.my_leads()));
+
+-- 主题：名称和说明课题组都能读；管理员能建、改、删，负责人能改自己负责的
 create policy topics_select on public.topics for select to authenticated
   using ((select private.is_internal()));
 create policy topics_write on public.topics for all to authenticated
   using ((select private.perm('manage'))) with check ((select private.perm('manage')));
+
+create policy topics_lead_update on public.topics for update to authenticated
+  using (id in (select private.my_leads())) with check (id in (select private.my_leads()));
+
+-- 申请：本人、管理员看得到；加入主题的申请，该主题的负责人也看得到。提交和处理都走下面的函数，不开放直接写
+create policy topic_requests_select on public.topic_requests for select to authenticated using (
+  (user_id = (select auth.uid()) and (select private.is_internal())) or (select private.perm('manage'))
+  or (kind = 'join' and topic_id in (select private.my_leads())));
 
 -- 主题成员：只看得到自己所在主题的名单；增减走 set_topic_members()，不开放直接写
 create policy topic_members_select on public.topic_members for select to authenticated using (
@@ -1193,7 +1303,7 @@ returns jsonb
 language sql stable security definer set search_path = ''
 as $$
   select jsonb_build_object(
-    'version', 5, 'exists', p.id is not null, 'session', private.session_alive(),
+    'version', 6, 'exists', p.id is not null, 'session', private.session_alive(),
     'is_active', coalesce(p.is_active and coalesce(a.is_active, true), false),
     'can_manage', private.perm('manage'),
     'agency_id', p.agency_id, 'agency_name', a.name)
@@ -1296,7 +1406,11 @@ as $$
 declare
   n integer;
 begin
-  if not (private.perm('manage') or private.perm('edit_all')) then raise exception '只有管理员可以分配合作机构'; end if;
+  if not (private.perm('manage') or private.perm('edit_all')) and (coalesce(cardinality(pids), 0) = 0
+     or exists (select 1 from unnest(pids) x where not exists (
+          select 1 from public.patents p where p.id = x and p.topic_id in (select private.my_leads())))) then
+    raise exception '只有管理员和该主题的负责人可以分配合作机构';
+  end if;
   if p_agency is not null and not exists (select 1 from public.agencies a where a.id = p_agency and a.is_active) then
     raise exception '合作机构不存在或已停用';
   end if;
@@ -1340,21 +1454,126 @@ end;
 $$;
 
 -- 设置主题成员（整份名单）。在主题里有条目的人始终保留
-create or replace function public.set_topic_members(p_topic uuid, p_users uuid[])
+--   p_leads 负责人名单，只有管理员能传；空值 = 负责人不变
+create or replace function public.set_topic_members(p_topic uuid, p_users uuid[], p_leads uuid[] default null)
 returns integer
 language plpgsql security definer set search_path = ''
 as $$
+declare
+  v_mgr boolean := private.perm('manage');
 begin
-  if not private.perm('manage') then raise exception '只有管理员可以设置主题成员'; end if;
+  if not v_mgr and p_topic not in (select private.my_leads()) then raise exception '只有管理员和该主题的负责人可以设置主题成员'; end if;
+  if not v_mgr and p_leads is not null then raise exception '只有管理员可以指定负责人'; end if;
   if not exists (select 1 from public.topics t where t.id = p_topic) then raise exception '这个主题已经不存在，请刷新'; end if;
   delete from public.topic_members m
-  where m.topic_id = p_topic and m.user_id <> all (coalesce(p_users, '{}'))
+  where m.topic_id = p_topic and m.user_id <> all (coalesce(p_users, '{}') || coalesce(p_leads, '{}'))
+    and (p_leads is not null or not m.is_lead)
     and not exists (select 1 from public.patents p where p.topic_id = p_topic and p.owner_id = m.user_id and p.deleted_at is null);
   insert into public.topic_members (topic_id, user_id)
-  select p_topic, p.id from public.profiles p where p.id = any (p_users) and p.agency_id is null
+  select p_topic, p.id from public.profiles p
+  where p.id = any (coalesce(p_users, '{}') || coalesce(p_leads, '{}')) and p.agency_id is null and p.is_active
   on conflict do nothing;
+  if p_leads is not null then
+    update public.topic_members set is_lead = (user_id = any (p_leads))
+    where topic_id = p_topic and is_lead <> (user_id = any (p_leads));
+  end if;
   return (select count(*) from public.topic_members m where m.topic_id = p_topic);
 end;
+$$;
+
+-- 提交申请：p_kind = join（加入 p_topic）/ create（新建主题 p_name）
+create or replace function public.request_topic(
+  p_kind text, p_topic uuid default null, p_name text default '', p_description text default '', p_reason text default '')
+returns uuid
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_id uuid;
+begin
+  if not private.is_internal() then raise exception '没有权限执行该操作'; end if;
+  perform pg_advisory_xact_lock(hashtext('topic_request:' || auth.uid()::text));
+  if p_kind = 'join' then
+    if not exists (select 1 from public.topics t where t.id = p_topic) then raise exception '这个主题已经不存在，请刷新'; end if;
+    if private.sees_all() or p_topic in (select private.my_topics()) then raise exception '你已经能看到这个主题'; end if;
+    if exists (select 1 from public.topic_requests r where r.user_id = auth.uid() and r.kind = 'join' and r.topic_id = p_topic and r.status = 'pending') then
+      raise exception '已经申请过了，请等待处理';
+    end if;
+  elsif p_kind = 'create' then
+    if private.perm('manage') then raise exception '你可以直接新建主题，不用申请'; end if;
+    if coalesce(btrim(p_name), '') = '' then raise exception '请填写主题名称'; end if;
+    if exists (select 1 from public.topics t where lower(btrim(t.name)) = lower(btrim(p_name))) then raise exception '已经有同名的主题，可以直接申请加入'; end if;
+    if (select count(*) from public.topic_requests r where r.user_id = auth.uid() and r.kind = 'create' and r.status = 'pending') >= 3 then
+      raise exception '你已有 3 个新建申请在等待处理，请先等结果';
+    end if;
+  else raise exception '未知的申请类型';
+  end if;
+  insert into public.topic_requests (kind, user_id, topic_id, name, description, reason)
+  values (p_kind, auth.uid(), case when p_kind = 'join' then p_topic end,
+          case when p_kind = 'create' then left(btrim(p_name), 60) else '' end,
+          left(btrim(coalesce(p_description, '')), 1000), left(btrim(coalesce(p_reason, '')), 500))
+  returning id into v_id;
+  return v_id;
+end;
+$$;
+
+-- 处理申请。新建类只有管理员能处理，通过后主题建好、申请人成为负责人；p_name / p_description 可以在通过时改
+create or replace function public.decide_request(
+  p_id uuid, p_ok boolean, p_reply text default '', p_name text default null, p_description text default null, p_color text default '#0b5eb2')
+returns uuid
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  r public.topic_requests%rowtype;
+begin
+  select * into r from public.topic_requests where id = p_id for update;
+  if r.id is null or not (private.perm('manage') or (r.kind = 'join' and r.topic_id in (select private.my_leads()))) then
+    raise exception '没有权限处理这条申请';
+  end if;
+  if r.status <> 'pending' then raise exception '这条申请已经处理过了，请刷新'; end if;
+  if p_ok then
+    if not exists (select 1 from public.profiles p where p.id = r.user_id and p.is_active and p.agency_id is null) then
+      raise exception '申请人的账号已停用，不能通过';
+    end if;
+    if r.kind = 'create' then
+      insert into public.topics (name, description, color, sort_order)
+      values (coalesce(nullif(btrim(p_name), ''), r.name), coalesce(p_description, r.description), p_color,
+              coalesce((select max(t.sort_order) from public.topics t), 0) + 1)
+      returning id into r.topic_id;
+    end if;
+    insert into public.topic_members (topic_id, user_id, is_lead) values (r.topic_id, r.user_id, r.kind = 'create')
+    on conflict (topic_id, user_id) do nothing;
+  end if;
+  update public.topic_requests set status = case when p_ok then 'approved' else 'rejected' end, topic_id = r.topic_id,
+    reply = left(btrim(coalesce(p_reply, '')), 500), decided_by = auth.uid(), decided_at = now()
+  where id = p_id;
+  return r.topic_id;
+end;
+$$;
+
+-- 申请人：还没处理的 → 撤回；已有结果的 → 标为看过
+create or replace function public.close_request(p_id uuid)
+returns void
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if not private.is_internal() then raise exception '没有权限执行该操作'; end if;
+  delete from public.topic_requests where id = p_id and user_id = auth.uid() and status = 'pending';
+  update public.topic_requests set seen_at = now() where id = p_id and user_id = auth.uid() and status <> 'pending';
+end;
+$$;
+
+-- 能不能给这家机构开账号、重置密码（账号服务会来问）。管理员都可以；负责人限自己建的机构，
+-- 并且这家机构手上只有他负责的主题的条目，否则他可以借机构账号看到别的主题
+create or replace function public.can_open_account(p_agency uuid, p_target uuid default null)
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select private.perm('manage') or (
+    exists (select private.my_leads())
+    and exists (select 1 from public.agencies a where a.id = p_agency and a.is_active and a.created_by = auth.uid())
+    and (p_target is null or exists (select 1 from public.profiles p where p.id = p_target and p.agency_id = p_agency))
+    and not exists (select 1 from public.patents p where p.agency_id = p_agency
+                    and (p.topic_id is null or p.topic_id not in (select private.my_leads()))));
 $$;
 
 -- 账号归属：归到某家机构（p_agency 非空），或转回课题组（p_agency 为空，需给出新角色）
@@ -1510,14 +1729,18 @@ grant  execute on all functions in schema private to authenticated, service_role
 revoke execute on function
   public.whoami(), public.partner_patents(), public.partner_people(), public.mark_seen(uuid[], text),
   public.add_record(uuid, text, text, date, text, uuid[], jsonb, jsonb), public.trash_patent(uuid), public.restore_patent(uuid),
-  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_topic_members(uuid, uuid[]), public.set_account_agency(uuid, uuid, text),
+  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_topic_members(uuid, uuid[], uuid[]),
+  public.request_topic(text, uuid, text, text, text), public.decide_request(uuid, boolean, text, text, text, text), public.close_request(uuid),
+  public.can_open_account(uuid, uuid), public.set_account_agency(uuid, uuid, text),
   public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage(),
   public.revoke_user_sessions(uuid), public.resolve_login(text, boolean), public.hit_rate_limit(text, integer, integer)
 from public, anon, authenticated;
 grant execute on function
   public.whoami(), public.partner_patents(), public.partner_people(), public.mark_seen(uuid[], text),
   public.add_record(uuid, text, text, date, text, uuid[], jsonb, jsonb), public.trash_patent(uuid), public.restore_patent(uuid),
-  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_topic_members(uuid, uuid[]), public.set_account_agency(uuid, uuid, text),
+  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_topic_members(uuid, uuid[], uuid[]),
+  public.request_topic(text, uuid, text, text, text), public.decide_request(uuid, boolean, text, text, text, text), public.close_request(uuid),
+  public.can_open_account(uuid, uuid), public.set_account_agency(uuid, uuid, text),
   public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage()
 to authenticated;
 grant execute on function

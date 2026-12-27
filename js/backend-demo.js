@@ -2,8 +2,8 @@
 // 权限规则与 supabase/schema.sql 保持一致；人名、机构名均为虚构
 // config.js 里填好 SUPABASE_URL / SUPABASE_KEY 后会自动切换到真实后端
 
-const DB_KEY = 'pt_demo_db_v6';
-const SES_KEY = 'pt_demo_session_v6';
+const DB_KEY = 'pt_demo_db_v7';
+const SES_KEY = 'pt_demo_session_v7';
 
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36));
 const now = () => new Date().toISOString();
@@ -17,8 +17,6 @@ const SYSTEM_KINDS = ['stage', 'assign'];
 const DEFAULT_ROLES = [
   { key: 'student', label: '学生', description: '撰写自己的条目、上报进度；同主题的条目只读，看不到其他主题的条目',
     can_own: true, can_comment: false, can_edit_all: false, can_manage: false, on_board: true, sort_order: 1 },
-  { key: 'teacher', label: '老师 / 导师', description: '对所有条目提出批注和意见；不能修改或删除别人的条目',
-    can_own: false, can_comment: true, can_edit_all: false, can_manage: false, on_board: false, sort_order: 2 },
   { key: 'admin', label: '管理员', description: '管理账号、名单、合作机构、角色；可修改所有条目',
     can_own: true, can_comment: true, can_edit_all: true, can_manage: true, on_board: true, sort_order: 3 },
   { key: 'agency', label: '代理机构', description: '只能看到交给本机构的条目，可提意见、传文件；看不到其他条目和人员',
@@ -27,11 +25,11 @@ const DEFAULT_ROLES = [
 
 function seed() {
   const [u1, u2, u3, u4, u5, u6, g1, g2, t1, t2, t3] = Array.from({ length: 11 }, uid);
-  const P = (id, name, username, role, sort, o = {}) => ({ id, name, username, role, show_on_board: role !== 'teacher' && role !== 'agency',
+  const P = (id, name, username, role, sort, o = {}) => ({ id, name, username, role, show_on_board: role !== 'agency',
     sort_order: sort, agency_id: null, is_active: true, created_at: daysAgo(40), ...o });
   const profiles = [
     P(u1, '张三', 'zhangsan', 'admin', 1), P(u2, '李四', 'lisi', 'student', 2), P(u3, '王五', 'wangwu', 'student', 3),
-    P(u4, '陈老师', 'chen', 'teacher', 9, { created_at: daysAgo(20) }),
+    P(u4, '陈老师', 'chen', 'admin', 9, { show_on_board: false, created_at: daysAgo(20) }),
     P(u5, '周经办', 'zhou', 'agency', 20, { agency_id: g1, created_at: daysAgo(18) }),
     P(u6, '吴经办', 'wu', 'agency', 21, { agency_id: g2, created_at: daysAgo(10) }),
   ];
@@ -48,7 +46,7 @@ function seed() {
   const R = (name, aliases, role, user_id = null, agency_id = null) => ({ id: uid(), name, aliases, role, user_id, agency_id, locked: false, note: '', created_at: daysAgo(40) });
   const roster = [
     R('张三', ['三哥'], 'admin', u1), R('李四', ['小李'], 'student', u2), R('王五', [], 'student', u3),
-    R('陈老师', ['dr.chen'], 'teacher', u4), R('周经办', [], 'agency', u5, g1), R('吴经办', [], 'agency', u6, g2),
+    R('陈老师', ['dr.chen'], 'admin', u4), R('周经办', [], 'agency', u5, g1), R('吴经办', [], 'agency', u6, g2),
     R('赵六', ['小赵', 'zhaoliu'], 'student'),
   ];
   const T = (owner, title, progress, stage, o = {}) => ({
@@ -90,15 +88,16 @@ function seed() {
     E(patents[1], 'submit', '交底书初稿提交，请老师先看一下整体思路。', 0, u1),
   ];
   patents[7].updated_at = daysAgo(1);
-  const topic_members = [{ topic_id: t2, user_id: u2, by_item: false }];
-  patents.forEach((p) => { if (p.topic_id && !topic_members.some((m) => m.topic_id === p.topic_id && m.user_id === p.owner_id)) topic_members.push({ topic_id: p.topic_id, user_id: p.owner_id, by_item: true }); });
-  return { roles: DEFAULT_ROLES, agencies, topics, topic_members, profiles, accounts, roster, settings: [{ key: 'register_code', value: '' }], patents, events, files: [], marks: [] };
+  const topic_members = [{ topic_id: t2, user_id: u2, by_item: false, is_lead: false }, { topic_id: t3, user_id: u3, by_item: false, is_lead: true }];   // 王五是「联合决策」的负责人
+  const requests = [{ id: uid(), kind: 'join', user_id: u2, topic_id: t3, name: '', description: '', reason: '我这篇的阈值方法和这个方向有关，想参考一下', status: 'pending', reply: '', decided_by: null, decided_at: null, seen_at: null, created_at: daysAgo(1) }];
+  patents.forEach((p) => { if (p.topic_id && !topic_members.some((m) => m.topic_id === p.topic_id && m.user_id === p.owner_id)) topic_members.push({ topic_id: p.topic_id, user_id: p.owner_id, by_item: true, is_lead: false }); });
+  return { roles: DEFAULT_ROLES, agencies, topics, topic_members, requests, profiles, accounts, roster, settings: [{ key: 'register_code', value: '' }], patents, events, files: [], marks: [] };
 }
 
 function load() {
   try {
     const d = JSON.parse(localStorage.getItem(DB_KEY));
-    if (d && d.profiles && d.topic_members) return d;
+    if (d && d.profiles && d.requests) return d;
   } catch { /* ignore */ }
   const d = seed();
   localStorage.setItem(DB_KEY, JSON.stringify(d));
@@ -134,6 +133,11 @@ export function createDemoBackend(cfg = {}) {
   const myAgency = () => (activeUser(me()) ? me().agency_id : null);
   const pat = (id) => db.patents.find((p) => p.id === id);
   const seesAll = () => internal() && (perm('comment') || perm('edit_all') || perm('manage'));
+  const leads = (id) => internal() && db.topic_members.some((m) => m.topic_id === id && m.user_id === session.userId && m.is_lead);
+  const isAnyLead = () => internal() && db.topic_members.some((m) => m.user_id === session.userId && m.is_lead);
+  // 与数据库的 can_open_account 一致
+  const canOpenAccount = (aid) => perm('manage') || (isAnyLead() && agencyOf(aid)?.is_active && agencyOf(aid).created_by === session.userId
+    && !db.patents.some((p) => p.agency_id === aid && !leads(p.topic_id)));
   const inMyTopics = (id) => !!id && db.topic_members.some((m) => m.topic_id === id && m.user_id === session.userId);
   const canRead = (p) => !!p && ((internal() && (!p.deleted_at || perm('edit_all')) && (seesAll() || p.owner_id === session.userId || inMyTopics(p.topic_id)))
     || (!p.deleted_at && p.agency_visible && !!p.agency_id && p.agency_id === myAgency()));
@@ -177,9 +181,9 @@ export function createDemoBackend(cfg = {}) {
     if (p.topic_id === oldTopic && p.owner_id === oldOwner) return;
     const hasItem = (t, u) => db.patents.some((x) => x.topic_id === t && x.owner_id === u && !x.deleted_at);
     if (oldTopic && (perm('manage') || perm('edit_all')) && !hasItem(oldTopic, oldOwner)) {
-      db.topic_members = db.topic_members.filter((m) => !(m.by_item && m.topic_id === oldTopic && m.user_id === oldOwner));
+      db.topic_members = db.topic_members.filter((m) => !(m.by_item && !m.is_lead && m.topic_id === oldTopic && m.user_id === oldOwner));
     }
-    if (p.topic_id && !db.topic_members.some((m) => m.topic_id === p.topic_id && m.user_id === p.owner_id)) db.topic_members.push({ topic_id: p.topic_id, user_id: p.owner_id, by_item: true });
+    if (p.topic_id && !db.topic_members.some((m) => m.topic_id === p.topic_id && m.user_id === p.owner_id)) db.topic_members.push({ topic_id: p.topic_id, user_id: p.owner_id, by_item: true, is_lead: false });
   };
   const nameTaken = (name, id) => db.profiles.some((p) => p.id !== id && norm(p.name) === norm(name))
     || db.roster.some((r) => r.user_id !== id && [r.name, ...r.aliases].some((k) => norm(k) === norm(name)));
@@ -238,7 +242,7 @@ export function createDemoBackend(cfg = {}) {
       persist(); return delay();
     },
 
-    async registrationInfo() { return delay({ code_required: !!db.settings.find((s) => s.key === 'register_code')?.value, version: 4 }); },
+    async registrationInfo() { return delay({ code_required: !!db.settings.find((s) => s.key === 'register_code')?.value, version: 5 }); },
 
     async checkName(name, code = '') {
       const need = db.settings.find((s) => s.key === 'register_code')?.value;
@@ -264,13 +268,15 @@ export function createDemoBackend(cfg = {}) {
     },
 
     async adminCreateAccount({ name, aliases = [], role, agency_id = null, roster_id, username, password }) {
-      if (!perm('manage')) deny('只有管理员可以执行此操作');
+      const mgr = perm('manage');
+      if (!mgr && !(agency_id && canOpenAccount(agency_id))) deny(agency_id ? '只能给自己建的机构开账号、重置密码；这家机构如果还接了别的主题，请联系管理员' : '只有管理员可以执行此操作');
       if (agency_id) role = 'agency';
       return atomic(() => {
         const hits = roster_id ? db.roster.filter((r) => r.id === roster_id) : findRoster(name);
         if (hits.length > 1) throw new Error('这个姓名匹配到多条名单记录，请先在名单里处理');
         let entry = hits[0];
         if (entry?.user_id) throw new Error('这个姓名已经有账号了');
+        if (entry && !mgr && entry.agency_id !== agency_id) throw new Error('这个姓名已经在名单里，请换一个或联系管理员');
         if (entry) Object.assign(entry, { role, agency_id, aliases: [...entry.aliases, ...aliases], locked: false });
         else db.roster.push(entry = { id: uid(), name, aliases, role, agency_id, user_id: null, locked: false, note: '', created_at: now() });
         checkRoster(entry);
@@ -279,7 +285,8 @@ export function createDemoBackend(cfg = {}) {
     },
 
     async adminResetPassword(userId, password) {
-      if (!perm('manage')) deny('只有管理员可以执行此操作');
+      const aid = db.profiles.find((p) => p.id === userId)?.agency_id;
+      if (!perm('manage') && !(aid && canOpenAccount(aid))) deny(aid ? '只能给自己建的机构开账号、重置密码；这家机构如果还接了别的主题，请联系管理员' : '只有管理员可以执行此操作');
       if (!password || password.length < 6) throw new Error('密码至少 6 位');
       return atomic(() => { db.accounts.find((a) => a.userId === userId).password = password; });
     },
@@ -299,11 +306,12 @@ export function createDemoBackend(cfg = {}) {
       const known = new Set([...patents.map((p) => p.owner_id), ...events.map((e) => e.author_id), ...files.map((f) => f.uploaded_by)]);
       const profiles = [...db.profiles].sort((a, b) => a.sort_order - b.sort_order);
       return delay(clone({
-        who: { version: 5, exists: true, session: true, is_active: true, can_manage: mgr, agency_id: mine, agency_name: agencyOf(mine)?.name || null },
+        who: { version: 6, exists: true, session: true, is_active: true, can_manage: mgr, agency_id: mine, agency_name: agencyOf(mine)?.name || null },
         roles: [...db.roles].sort((a, b) => a.sort_order - b.sort_order).filter((r) => !mine || r.key === 'agency'),
         agencies: mine ? [] : db.agencies,
         topics: mine ? [] : [...db.topics].sort((a, b) => a.sort_order - b.sort_order || a.created_at.localeCompare(b.created_at)),
         topicMembers: mine ? [] : db.topic_members.filter((m) => seesAll() || inMyTopics(m.topic_id)),
+        requests: mine ? [] : db.requests.filter((r) => (r.status === 'pending' || !r.seen_at) && (r.user_id === session.userId || mgr || (r.kind === 'join' && leads(r.topic_id)))),
         profiles: mine ? [...profiles.filter((p) => p.agency_id === mine), ...profiles.filter((p) => !p.agency_id && known.has(p.id)).map(({ id, name }) => ({ id, name }))] : profiles,
         patents: mine ? patents.map(({ description, created_by, deleted_at, deleted_by, topic_id, ...p }) => p) : patents,
         events, files,
@@ -370,15 +378,15 @@ export function createDemoBackend(cfg = {}) {
 
     // ---- 合作机构 ----
     async addAgency(row) {
-      if (!perm('manage')) deny();
+      if (!perm('manage') && !isAnyLead()) deny();
       return atomic(() => {
         if (db.agencies.some((a) => norm(a.name) === norm(row.name))) throw new Error('已经有同名的合作机构');
-        const a = { id: uid(), contact: '', note: '', is_active: true, sort_order: db.agencies.length + 1, created_at: now(), ...row };
+        const a = { id: uid(), contact: '', note: '', is_active: true, sort_order: db.agencies.length + 1, ...row, created_at: now(), created_by: session.userId };
         db.agencies.push(a); return a;
       });
     },
     async updateAgency(id, patch) {
-      if (!perm('manage')) deny();
+      if (!perm('manage') && !(isAnyLead() && agencyOf(id)?.created_by === session.userId && !('is_active' in patch) && !('sort_order' in patch))) deny();
       return atomic(() => {
         if (patch.name && db.agencies.some((a) => a.id !== id && norm(a.name) === norm(patch.name))) throw new Error('已经有同名的合作机构');
         Object.assign(agencyOf(id), patch);
@@ -393,7 +401,7 @@ export function createDemoBackend(cfg = {}) {
       });
     },
     async assignAgency(patentIds, agencyId, { visible = true, shareFiles = null, shareEvents = null, shareTeamFiles = false } = {}) {
-      if (!perm('manage') && !perm('edit_all')) deny('只有管理员可以分配合作机构');
+      if (!perm('manage') && !perm('edit_all') && !(patentIds.length && patentIds.every((id) => leads(pat(id)?.topic_id)))) deny('只有管理员和该主题的负责人可以分配合作机构');
       if (agencyId && !agencyOf(agencyId)?.is_active) throw new Error('合作机构不存在或已停用');
       return atomic(() => {
         for (const p of db.patents.filter((x) => patentIds.includes(x.id) && !x.deleted_at)) {
@@ -420,7 +428,7 @@ export function createDemoBackend(cfg = {}) {
       });
     },
     async updateTopic(id, patch) {
-      if (!perm('manage')) deny();
+      if (!perm('manage') && !(leads(id) && !('sort_order' in patch))) deny();
       return atomic(() => checkTopic(Object.assign(db.topics.find((t) => t.id === id), patch)));
     },
     async deleteTopic(id) {
@@ -428,16 +436,59 @@ export function createDemoBackend(cfg = {}) {
       return atomic(() => {
         db.topics = db.topics.filter((t) => t.id !== id);
         db.topic_members = db.topic_members.filter((m) => m.topic_id !== id);
+        db.requests = db.requests.filter((r) => r.topic_id !== id);
         db.patents.forEach((p) => { if (p.topic_id === id) p.topic_id = null; });
       });
     },
-    async setTopicMembers(topicId, userIds) {
-      if (!perm('manage')) deny('只有管理员可以设置主题成员');
+    async setTopicMembers(topicId, userIds, newLeads = null) {
+      const mgr = perm('manage');
+      if (!mgr && !leads(topicId)) deny('只有管理员和该主题的负责人可以设置主题成员');
+      if (!mgr && newLeads) deny('只有管理员可以指定负责人');
       needTopic(topicId);
       return atomic(() => {
-        const keep = new Set([...userIds, ...db.patents.filter((p) => p.topic_id === topicId && !p.deleted_at).map((p) => p.owner_id)]);
-        db.topic_members = db.topic_members.filter((m) => m.topic_id !== topicId || keep.has(m.user_id));
-        userIds.forEach((u) => { if (!db.topic_members.some((m) => m.topic_id === topicId && m.user_id === u)) db.topic_members.push({ topic_id: topicId, user_id: u, by_item: false }); });
+        const add = [...new Set([...userIds, ...(newLeads || [])])];
+        const keep = new Set([...add, ...db.patents.filter((p) => p.topic_id === topicId && !p.deleted_at).map((p) => p.owner_id)]);
+        db.topic_members = db.topic_members.filter((m) => m.topic_id !== topicId || keep.has(m.user_id) || (m.is_lead && !newLeads));
+        add.forEach((u) => { if (!db.topic_members.some((m) => m.topic_id === topicId && m.user_id === u)) db.topic_members.push({ topic_id: topicId, user_id: u, by_item: false, is_lead: false }); });
+        if (newLeads) db.topic_members.forEach((m) => { if (m.topic_id === topicId) m.is_lead = newLeads.includes(m.user_id); });
+      });
+    },
+    async requestTopic({ kind, topic_id = null, name = '', description = '', reason = '' }) {
+      if (!internal()) deny();
+      const mineOpen = db.requests.filter((r) => r.user_id === session.userId && r.kind === kind && r.status === 'pending');
+      if (kind === 'join') {
+        needTopic(topic_id);
+        if (seesAll() || inMyTopics(topic_id)) throw new Error('你已经能看到这个主题');
+        if (mineOpen.some((r) => r.topic_id === topic_id)) throw new Error('已经申请过了，请等待处理');
+      } else {
+        if (perm('manage')) throw new Error('你可以直接新建主题，不用申请');
+        if (!name.trim()) throw new Error('请填写主题名称');
+        if (db.topics.some((t) => norm(t.name) === norm(name))) throw new Error('已经有同名的主题，可以直接申请加入');
+        if (mineOpen.length >= 3) throw new Error('你已有 3 个新建申请在等待处理，请先等结果');
+      }
+      return atomic(() => { db.requests.push({ id: uid(), kind, user_id: session.userId, topic_id, name: name.trim(), description, reason, status: 'pending', reply: '', decided_by: null, decided_at: null, seen_at: null, created_at: now() }); });
+    },
+    async decideRequest(id, ok, { reply = '', name = null, description = null, color = '#0b5eb2' } = {}) {
+      const r = db.requests.find((x) => x.id === id);
+      if (!r || !(perm('manage') || (r.kind === 'join' && leads(r.topic_id)))) deny('没有权限处理这条申请');
+      if (r.status !== 'pending') throw new Error('这条申请已经处理过了，请刷新');
+      return atomic(() => {
+        if (ok) {
+          const u = db.profiles.find((p) => p.id === r.user_id);
+          if (!u?.is_active || u.agency_id) throw new Error('申请人的账号已停用，不能通过');
+          if (r.kind === 'create') {
+            const t = { id: uid(), name: name || r.name, description: description ?? r.description, color, default_agency_id: null, sort_order: Math.max(0, ...db.topics.map((x) => x.sort_order)) + 1, created_at: now() };
+            checkTopic(t); db.topics.push(t); r.topic_id = t.id;
+          }
+          if (!db.topic_members.some((m) => m.topic_id === r.topic_id && m.user_id === r.user_id)) db.topic_members.push({ topic_id: r.topic_id, user_id: r.user_id, by_item: false, is_lead: r.kind === 'create' });
+        }
+        Object.assign(r, { status: ok ? 'approved' : 'rejected', reply, decided_by: session.userId, decided_at: now() });
+      });
+    },
+    async closeRequest(id) {
+      return atomic(() => {
+        const r = db.requests.find((x) => x.id === id && x.user_id === session.userId);
+        if (r?.status === 'pending') db.requests = db.requests.filter((x) => x !== r); else if (r) r.seen_at = now();
       });
     },
     async assignTopic(patentIds, topicId) {
@@ -463,6 +514,8 @@ export function createDemoBackend(cfg = {}) {
         }
         Object.assign(p, patch);
         if ((p.role === 'agency') !== !!p.agency_id) throw new Error('「代理机构」身份必须对应一家合作机构');
+        const row = db.roster.find((x) => x.user_id === id);
+        if (row) Object.assign(row, { role: p.role, agency_id: p.agency_id || null });
         needManager();
       });
     },
