@@ -138,6 +138,14 @@ export function createDemoBackend(cfg = {}) {
   // 与数据库的 can_open_account 一致
   const canOpenAccount = (aid) => perm('manage') || (isAnyLead() && agencyOf(aid)?.is_active && agencyOf(aid).created_by === session.userId
     && !db.patents.some((p) => p.agency_id === aid && !leads(p.topic_id)));
+  // 能看全部的人（管理员）不靠成员身份：在主题里没有条目时，不留成员记录。没有管理权限的角色当了负责人的除外
+  const dropIdleSeers = (id) => {
+    db.topic_members = db.topic_members.filter((m) => {
+      const r = m.topic_id === id && roleOf(db.profiles.find((p) => p.id === m.user_id));
+      return !r || !(r.can_manage || ((r.can_comment || r.can_edit_all) && !m.is_lead))
+        || db.patents.some((p) => p.topic_id === id && p.owner_id === m.user_id && !p.deleted_at);
+    });
+  };
   const inMyTopics = (id) => !!id && db.topic_members.some((m) => m.topic_id === id && m.user_id === session.userId);
   const canRead = (p) => !!p && ((internal() && (!p.deleted_at || perm('edit_all')) && (seesAll() || p.owner_id === session.userId || inMyTopics(p.topic_id)))
     || (!p.deleted_at && p.agency_visible && !!p.agency_id && p.agency_id === myAgency()));
@@ -451,6 +459,7 @@ export function createDemoBackend(cfg = {}) {
         db.topic_members = db.topic_members.filter((m) => m.topic_id !== topicId || keep.has(m.user_id) || (m.is_lead && !newLeads));
         add.forEach((u) => { if (!db.topic_members.some((m) => m.topic_id === topicId && m.user_id === u)) db.topic_members.push({ topic_id: topicId, user_id: u, by_item: false, is_lead: false }); });
         if (newLeads) db.topic_members.forEach((m) => { if (m.topic_id === topicId) m.is_lead = newLeads.includes(m.user_id); });
+        dropIdleSeers(topicId);
       });
     },
     async requestTopic({ kind, topic_id = null, name = '', description = '', reason = '' }) {

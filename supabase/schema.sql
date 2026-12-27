@@ -1453,6 +1453,18 @@ begin
 end;
 $$;
 
+-- 能看全部的人（管理员）不靠成员身份：在主题里没有条目时，不留成员记录。没有管理权限的角色当了负责人的除外。
+-- 不加 security definer：只在 set_topic_members() 和本脚本里有权限真正删除
+create or replace function private.drop_idle_seers(p_topic uuid default null)
+returns void
+language sql set search_path = ''
+as $$
+  delete from public.topic_members m using public.profiles p, public.roles r
+  where p.id = m.user_id and r.key = p.role and (p_topic is null or m.topic_id = p_topic)
+    and (r.can_manage or ((r.can_comment or r.can_edit_all) and not m.is_lead))
+    and not exists (select 1 from public.patents t where t.topic_id = m.topic_id and t.owner_id = m.user_id and t.deleted_at is null);
+$$;
+
 -- 设置主题成员（整份名单）。在主题里有条目的人始终保留
 --   p_leads 负责人名单，只有管理员能传；空值 = 负责人不变
 create or replace function public.set_topic_members(p_topic uuid, p_users uuid[], p_leads uuid[] default null)
@@ -1477,6 +1489,7 @@ begin
     update public.topic_members set is_lead = (user_id = any (p_leads))
     where topic_id = p_topic and is_lead <> (user_id = any (p_leads));
   end if;
+  perform private.drop_idle_seers(p_topic);
   return (select count(*) from public.topic_members m where m.topic_id = p_topic);
 end;
 $$;
@@ -1746,6 +1759,9 @@ to authenticated;
 grant execute on function
   public.revoke_user_sessions(uuid), public.resolve_login(text, boolean), public.hit_rate_limit(text, integer, integer)
 to service_role;
+
+-- 清掉以前留下的、没有条目的管理员成员记录（重复执行没有影响）
+do $$ begin perform private.drop_idle_seers(); end $$;
 
 -- 让接口立刻识别新的表和函数
 notify pgrst, 'reload schema';

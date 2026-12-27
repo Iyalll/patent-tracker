@@ -880,11 +880,25 @@ div.mc-link:hover .mc-name { color: var(--navy); }
 .empty-page b { font-size: 17px; color: var(--navy); }
 .empty-page p { margin: 8px auto; max-width: 560px; }
 .empty-page .btn { margin-top: 10px; }
-.member-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px 18px; max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
-.member-picks .check > span { display: block; }
+.member-picks { max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
 .member-picks i { font-style: normal; font-size: 12px; color: var(--muted); }
-.mp-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.mp-row select { width: auto; min-width: 92px; padding: 3px 8px; font-size: 13px; }
+.mp-group { padding: 10px 12px 12px; }
+.mp-group + .mp-group { border-top: 1px solid var(--line); background: var(--bg-2); }
+.mp-group h4 { margin: 0 0 6px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+.mp-group h4 b { font-weight: 400; color: var(--muted); }
+.mp-group.on h4 { color: var(--accent); }
+.mp-group > p { margin: 4px 0; }
+.mp-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 36px; padding: 4px 8px 4px 10px; border-radius: 8px; }
+.mp-group.on .mp-row { background: var(--accent-soft); }
+.mp-group.on .mp-row + .mp-row { margin-top: 4px; }
+.mp-group:not(.on) .mp-name { color: var(--text-2); }
+.mp-row.changed { box-shadow: inset 0 0 0 1.5px var(--warm); }
+.mp-name { min-width: 0; overflow-wrap: anywhere; }
+.mp-row select { width: 104px; flex: none; padding: 3px 8px; font-size: 13px; }
+.mp-fixed { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 8px; font-size: 13px; text-align: right; }
+.mp-fixed b { font-weight: 500; color: var(--text-2); }
+.mp-fixed em { font-style: normal; font-size: 12px; color: var(--muted); }
+.field-tip.mp-diff { color: var(--warm-deep); }
 .rq-card { padding: 16px 20px; margin-bottom: 16px; }
 .rq-row { display: flex; align-items: center; gap: 8px; padding: 9px 0; border-top: 1px solid var(--line-2); }
 .rq-main { flex: 1; min-width: 0; font-size: 13.5px; line-height: 1.7; overflow-wrap: anywhere; }
