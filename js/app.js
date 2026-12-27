@@ -1,13 +1,13 @@
 // 引用后面的 ?v= 是版本号：改过 js / css / config 后，把全站的版本号统一加一。
 // 浏览器据此不会混用新旧文件；已经打开的旧页面也据此提示刷新（见 checkVersion）
-import { api } from './api.js?v=5';
-import { createLogic } from './logic.js?v=5';
+import { api } from './api.js?v=6';
+import { createLogic } from './logic.js?v=6';
 import {
   esc, fmtDate, fmtShort, today, relTime, fmtSize, avatar, avatarColor, icon,
   toast, openModal, confirmDialog, busy,
-} from './ui.js?v=5';
-import { buildPreview, previewKind, opensInTab, safeBlob, typeLabel, invalidatePreview, clearPreviewCache } from './preview.js?v=5';
-import { mountNetCanvases } from './bg-net.js?v=5';
+} from './ui.js?v=6';
+import { buildPreview, previewKind, opensInTab, safeBlob, typeLabel, invalidatePreview, clearPreviewCache } from './preview.js?v=6';
+import { mountNetCanvases } from './bg-net.js?v=6';
 
 const cfg = window.APP_CONFIG;
 // 阶段的含义看 flag（见 config.js），名称随便改都不影响提醒、统计和筛选。
@@ -48,11 +48,11 @@ const lsNum = (k, d, min, max) => {
 };
 
 const S = {
-  me: null, who: null, roles: [], profiles: [], agencies: [], topics: [], roster: [], settings: [],
+  me: null, who: null, roles: [], profiles: [], agencies: [], topics: [], topicMembers: [], roster: [], settings: [],
   patents: [], trash: [], events: [], files: [], marks: [], loaded: false,
 };
 const IDX = {
-  roles: new Map(), profiles: new Map(), agencies: new Map(), topics: new Map(), patents: new Map(), patentsByTopic: new Map(),
+  roles: new Map(), profiles: new Map(), agencies: new Map(), topics: new Map(), topicMembers: new Map(), patents: new Map(), patentsByTopic: new Map(),
   eventsByPatent: new Map(), filesByPatent: new Map(), patentsByOwner: new Map(), marks: new Map(),
 };
 const savedHomeView = () => (localStorage.getItem('pt_home_view') === 'member' ? 'member' : 'topic');
@@ -82,6 +82,7 @@ function rebuildIndex() {
   IDX.agencies = new Map(S.agencies.map((a) => [a.id, a]));
   IDX.patents = new Map(S.patents.map((p) => [p.id, p]));
   IDX.topics = new Map(S.topics.map((x) => [x.id, x]));
+  IDX.topicMembers = new Map([...group(S.topicMembers || [], 'topic_id')].map(([k, l]) => [k, new Set(l.map((m) => m.user_id))]));
   IDX.patentsByOwner = group(S.patents, 'owner_id');
   IDX.patentsByTopic = new Map([[NO_TOPIC, []], ...S.topics.map((x) => [x.id, []])]);
   S.patents.forEach((p) => IDX.patentsByTopic.get(topicKey(p)).push(p));
@@ -97,6 +98,13 @@ const topicKey = (p) => (IDX.topics.has(p.topic_id) ? p.topic_id : NO_TOPIC);
 const topicOf = (p) => IDX.topics.get(p.topic_id);
 const inTopic = (key) => IDX.patentsByTopic.get(key) || [];
 const topicsOn = () => !isPartner() && S.who?.version >= 4;   // 数据库还没升级时，主题相关的入口全部不出现
+// 可见范围由数据库把关（数据库 v5 起），这里只决定页面怎么说明：管理员、老师看全部，其他人只看自己的和所在主题的
+const membersOn = () => topicsOn() && S.who.version >= 5;
+const roleSeesAll = (r) => !!(r.can_comment || r.can_edit_all || r.can_manage);
+const scoped = () => membersOn() && !roleSeesAll(roleOf(S.me));
+const topicMembers = (id) => IDX.topicMembers.get(id) || new Set();
+const joined = (id) => !scoped() || topicMembers(id).has(S.me.id);
+const myTopicList = () => S.topics.filter((x) => joined(x.id));
 const safeColor = (c) => (/^#[0-9a-f]{6}$/i.test(c || '') ? c : '#64748b');
 const topicTag = (x) => `<a class="topic-tag" style="--tc:${safeColor(x.color)}" href="#/topic/${x.id}">${esc(x.name)}</a>`;
 
@@ -384,7 +392,8 @@ async function render() {
   if (r.name === 'patent' && patent(r.id)) view = viewPatent(patent(r.id));
   else if (partner) view = viewWorkspace(notices);
   else if (r.name === 'member' && profile(r.id) && isInternal(profile(r.id))) view = viewMember(profile(r.id));
-  else if (r.name === 'topic' && topicsOn() && (r.id === NO_TOPIC || IDX.topics.has(r.id))) view = viewTopic(r.id, notices);
+  else if (r.name === 'topic' && topicsOn() && (r.id === NO_TOPIC || IDX.topics.has(r.id))) view = joined(r.id) || r.id === NO_TOPIC ? viewTopic(r.id, notices) : viewLockedTopic(IDX.topics.get(r.id));
+  else if (r.name === 'patent') view = `<div class="card empty-page"><b>打不开这篇条目</b><p class="muted">它可能已被删除，或者不在你能看到的范围里。</p><a class="btn" href="#/">回到总览</a></div>`;
   else if (r.name === 'all') view = viewAll();
   else if ((r.name === 'admin' || r.name === 'team') && canAssign()) view = viewAdmin(r.id);
   else view = viewHome(notices);
@@ -621,8 +630,9 @@ const heroHtml = (title, sub, actions, stats, en = '') => `<section class="hero-
 function viewHome(notices) {
   const byTopic = topicsOn() && UI.homeView === 'topic';
   const writers = new Set(S.patents.map((p) => p.owner_id)).size;
+  const board = boardMembers().filter((m) => !scoped() || m.id === S.me.id || patentsOf(m.id).length);   // 看不到条目的人不列出来，免得误以为 TA 一篇没写
   const hero = heroHtml('团队进度',
-    `<p class="hero-sub">${today()} · ${byTopic && S.topics.length ? `${S.topics.length} 个主题 · ` : ''}${byTopic ? writers : boardMembers().length} 位成员参与撰写 · 点击统计卡片快速筛选</p>`,
+    `<p class="hero-sub">${today()} · ${byTopic && S.topics.length ? `${S.topics.length} 个主题 · ` : ''}${byTopic ? writers : board.length} 位成员参与撰写 · ${scoped() ? '只统计你自己和所在主题的条目' : '点击统计卡片快速筛选'}</p>`,
     `${topicsOn() ? `<div class="seg mini on-dark" role="group" aria-label="首页显示方式">
         <button class="${byTopic ? 'on' : ''}" data-action="home-view" data-v="topic" aria-pressed="${byTopic}">按主题</button>
         <button class="${byTopic ? '' : 'on'}" data-action="home-view" data-v="member" aria-pressed="${!byTopic}">按成员</button></div>` : ''}
@@ -631,7 +641,7 @@ function viewHome(notices) {
   const upgrade = !topicsOn() && can('manage')
     ? `<div class="notice-bar">${icon.bell}<span>网页已是新版，数据库还没升级。请在 Supabase → SQL Editor 运行最新的 schema.sql，之后就能按主题管理。</span></div>` : '';
   if (byTopic) return `${hero}${blockedHtml(S.patents)}${topicBoardHtml(notices)}`;
-  const members = boardMembers().map((m) => memberCard(m)).join('') ||
+  const members = board.map((m) => memberCard(m)).join('') ||
     `<div class="empty">还没有在首页显示的成员。${can('manage') ? '可在「管理 → 账号」里勾选「首页显示」。' : ''}</div>`;
   return `${hero}${upgrade}${blockedHtml(S.patents)}${attentionHtml(S.patents, notices)}${feedHtml(S.patents)}
     <h2 class="sec-title accent-bar">成员进度</h2>
@@ -640,6 +650,7 @@ function viewHome(notices) {
 
 function topicBoardHtml(notices) {
   const rest = inTopic(NO_TOPIC);
+  const locked = S.topics.filter((x) => !joined(x.id));
   const tip = notices.length ? `<div class="notice-bar">${icon.bell}<span>你有 <b>${notices.length}</b> 篇待查看的新动态。</span>
       <button class="btn sm" data-action="open-notices">查看</button></div>` : '';
   const intro = S.topics.length ? '' : `<div class="card topic-intro"><div><b>还没有主题</b>
@@ -649,7 +660,7 @@ function topicBoardHtml(notices) {
     <div class="topic-bar"><h2 class="sec-title accent-bar">研究主题 <span class="count">${S.topics.length}</span></h2>
       ${can('manage') && S.topics.length ? `<button class="btn sm" data-action="add-topic">${icon.plus}新建主题</button>` : ''}</div>
     ${intro}
-    <div class="topic-list">${S.topics.map((x) => topicCard(x)).join('')}${rest.length ? topicCard(null) : ''}</div>`;
+    <div class="topic-list">${myTopicList().map((x) => topicCard(x)).join('')}${rest.length ? topicCard(null) : ''}${locked.map(lockedCard).join('')}</div>`;
 }
 
 // 某个范围里各撰写人的篇数，多的在前
@@ -664,6 +675,14 @@ function agencySplit(ps) {
 }
 const defaultAgency = (x) => activeAgencies().find((a) => a.id === x?.default_agency_id);
 
+// 没加入的主题：只有名称和说明
+const lockedCard = (x) => `<article class="card topic-card locked" style="--tc:${safeColor(x.color)}">
+    <div class="tc-head"><h3 class="tc-name">${esc(x.name)}</h3><span class="tag">未加入</span></div>
+    ${x.description ? `<p class="tc-desc">${esc(x.description)}</p>` : ''}</article>`;
+const viewLockedTopic = (x) => `<div class="crumbs"><a href="#/">总览</a>${icon.chevron}<span class="clip">${esc(x.name)}</span></div>
+  <div class="card empty-page"><b>你还没有加入「${esc(x.name)}」</b>${x.description ? `<p class="muted">${esc(x.description)}</p>` : ''}
+    <p class="muted">加入后才能看到其中的条目和文件，需要的话请联系管理员。</p><a class="btn" href="#/">回到总览</a></div>`;
+
 // 宽幅主题卡片；x 为空 = 未分类
 function topicCard(x) {
   const key = x?.id || NO_TOPIC;
@@ -674,6 +693,7 @@ function topicCard(x) {
   const org = agencySplit(ps);
   const def = defaultAgency(x);
   const nFiles = ps.reduce((n, p) => n + filesOf(p.id).length, 0);
+  const idle = x ? [...topicMembers(x.id)].map(profile).filter((m) => m && isInternal(m) && !ps.some((p) => p.owner_id === m.id)) : [];
   const metric = (k, v) => `<span>${k} <b>${v}</b></span>`;
   return `<article class="card topic-card ${x ? '' : 'loose'}" style="--tc:${safeColor(x?.color)}" data-href="#/topic/${key}">
     <div class="tc-head">
@@ -695,7 +715,7 @@ function topicCard(x) {
       </div>
       <div class="tc-side">
         <div><div class="ov-k">组成人员</div><div class="tc-chips">${writersOf(ps).map(({ m, n }) =>
-          `<span class="person-chip">${avatar(m, 'xs')}${esc(m?.name || '已删除成员')}<b>${n}</b></span>`).join('') || '<span class="muted small">暂无</span>'}</div></div>
+          `<span class="person-chip">${avatar(m, 'xs')}${esc(m?.name || '已删除成员')}<b>${n}</b></span>`).join('')}${idle.map((m) => `<span class="person-chip" title="主题成员，还没有条目">${avatar(m, 'xs')}${esc(m.name)}</span>`).join('') || (ps.length ? '' : '<span class="muted small">暂无</span>')}</div></div>
         ${org.list.length || S.agencies.length ? `<div><div class="ov-k">合作机构</div><div class="tc-chips">${org.list.map((o) => `<span class="tag org">${esc(o.name)} ${o.n} 篇</span>`).join('')}${org.none ? `<span class="tag">未分配 ${org.none} 篇</span>` : ''}${ps.length ? '' : '<span class="muted small">暂无</span>'}</div>
           ${def && org.none && canAssign() ? `<button class="link-btn" data-action="topic-assign" data-id="${key}">把未分配的 ${org.none} 篇分给「${esc(def.name)}」</button>` : ''}</div>` : ''}
       </div>
@@ -776,13 +796,13 @@ function viewMember(m) {
   const submitted = list.filter(isSubmitted).length;
   const self = m.id === S.me.id;
   const canNew = m.is_active && (can('edit_all') || (can('own') && self));
-  const rows = list.map((p) => itemRow(p)).join('') || `<div class="empty">还没有条目${canNew ? '，点击右上角「新建条目」添加' : ''}</div>`;
+  const rows = list.map((p) => itemRow(p)).join('') || `<div class="empty">${scoped() && !self ? 'TA 没有你能看到的条目' : `还没有条目${canNew ? '，点击右上角「新建条目」添加' : ''}`}</div>`;
   return `
     <div class="crumbs"><a href="#/">总览</a>${icon.chevron}<span>${esc(m.name)}</span></div>
     <div class="page-head">
       <div class="person-head">${avatar(m, 'xl')}<div>
         <h1>${esc(m.name)} <span class="role-tag lg">${esc(roleOf(m).label)}</span>${m.is_active ? '' : '<span class="role-tag lg">已停用</span>'}</h1>
-        <p class="muted">${list.length} 篇 · 已交专利中心 ${submitted}${done ? ` · <span class="good-text">已完成 ${done}</span>` : ''}</p>
+        <p class="muted">${list.length} 篇 · 已交专利中心 ${submitted}${done ? ` · <span class="good-text">已完成 ${done}</span>` : ''}${scoped() && !self ? ' · 只显示你能看到的条目' : ''}</p>
       </div></div>
       <div class="head-actions">
         ${canDelMember(m) ? `<button class="btn ghost danger-text" data-action="del-member" data-id="${m.id}">${icon.trash}${self ? '注销我的账号' : '停用 / 删除账号'}</button>` : ''}
@@ -1321,7 +1341,7 @@ function filteredPatents() {
 function viewAll() {
   const sel = (key, opts, label) =>
     `<select data-filter="${key}"><option value="">${label}</option>${opts.map(([v, t]) => `<option value="${esc(v)}" ${F[key] === v ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
-  const owners = S.profiles.filter((p) => patentsOf(p.id).length || boardMembers().includes(p));
+  const owners = S.profiles.filter((p) => patentsOf(p.id).length || (!scoped() && boardMembers().includes(p)));
   const orgs = S.agencies.length > 0;
   const tops = showTopics();
   const sortTh = (key, label, cls = '') => {
@@ -1340,7 +1360,7 @@ function viewAll() {
     </div>
     <div class="filters">
       <label class="search">${icon.search}<input data-filter="q" placeholder="搜索名称、说明、撰写人、${tops ? '主题、' : ''}申请号" value="${esc(F.q)}"></label>
-      ${tops ? sel('topic', [...S.topics.map((x) => [x.id, x.name]), [NO_TOPIC, '未分类']], '全部主题') : ''}
+      ${tops ? sel('topic', [...myTopicList().map((x) => [x.id, x.name]), [NO_TOPIC, '未分类']], '全部主题') : ''}
       ${sel('owner', owners.map((p) => [p.id, p.name]), '全部撰写人')}
       ${sel('stage', STAGES.map((s) => [s.name, s.name]), '全部阶段')}
       ${sel('kind', KINDS.map((k) => [k, k]), '全部类型')}
@@ -1549,10 +1569,10 @@ function adminAgencies() {
 
 function adminTopics() {
   return `
-    <div class="toolbar"><p class="muted small">把相关条目归到一个主题，首页按主题展示。意向机构只用来预选，不会自动分配；代理机构看不到主题。</p>
+    <div class="toolbar"><p class="muted small">${membersOn() ? '同主题的成员能互相看进度、下载文件，其他主题的条目看不到；老师和管理员看全部。' : ''}意向机构只用来预选，不会自动分配；代理机构看不到主题。</p>
       <button class="btn primary" data-action="add-topic">${icon.plus}新建主题</button></div>
     <div class="card table-card"><table class="table admin-table">
-      <thead><tr><th>颜色</th><th>名称</th><th>简单说明</th><th>意向机构</th><th>排序</th><th class="num">条目</th><th></th></tr></thead>
+      <thead><tr><th>颜色</th><th>名称</th><th>简单说明</th><th>意向机构</th><th>排序</th>${membersOn() ? '<th class="num">成员</th>' : ''}<th class="num">条目</th><th></th></tr></thead>
       <tbody>${S.topics.map((x) => {
         const n = inTopic(x.id).length;
         return `<tr data-topic="${x.id}">
@@ -1561,12 +1581,13 @@ function adminTopics() {
           <td><input name="description" value="${esc(x.description)}" placeholder="研究方向 / 对应项目"></td>
           <td>${agencySelect('default_agency_id', x.default_agency_id)}</td>
           <td><input type="number" name="sort_order" value="${x.sort_order}" class="w-num"></td>
+          ${membersOn() ? `<td class="num"><button class="link-btn" data-action="edit-topic" data-id="${x.id}" title="设置主题成员">${topicMembers(x.id).size} 人</button></td>` : ''}
           <td class="num"><a class="link" href="#/topic/${x.id}">${n}</a></td>
           <td class="nowrap"><button class="btn sm" data-action="topic-pick" data-id="${x.id}">归类条目</button>
             ${n ? `<button class="btn sm" data-action="topic-assign" data-id="${x.id}">分配机构</button>` : ''}
             <button class="icon-btn subtle" data-action="del-topic" data-id="${x.id}" title="删除主题">${icon.trash}</button></td>
         </tr>`;
-      }).join('') || '<tr><td colspan="7" class="empty">还没有主题</td></tr>'}</tbody></table></div>`;
+      }).join('') || '<tr><td colspan="8" class="empty">还没有主题</td></tr>'}</tbody></table></div>`;
 }
 const agencySelect = (name, value, none = '不指定') => `<select name="${name}"><option value="">${none}</option>${S.agencies.filter((a) => a.is_active || a.id === value)
   .map((a) => `<option value="${a.id}" ${a.id === value ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>`;
@@ -1576,7 +1597,7 @@ function adminRoles() {
     <div class="card perm-help">
       <b>权限说明</b>（角色 = 若干权限的组合，可以自由新建，例如「老师（管理员）」= 可审核 + 可管理）
       <ul>${PERMS.map(([, l, d]) => `<li><b>${l}</b>：${d}</li>`).join('')}
-        <li><b>课题组所有人</b>都能查看全部条目、记录，下载文件；<b>代理机构</b>只能看到交给它的条目里标为「共享」的内容</li></ul>
+        <li><b>能看到什么</b>：有「可审核」「可修改所有」「可管理」之一的看全部；其他成员只看得到自己的条目和所在主题的条目（只读，可下载文件），主题成员在「主题」里设置；<b>代理机构</b>只能看到交给它的条目里标为「共享」的内容</li></ul>
     </div>
     <div class="toolbar"><span></span><button class="btn primary" data-action="add-role">${icon.plus}新建角色</button></div>
     <div class="card table-card"><table class="table admin-table roles-table">
@@ -1661,7 +1682,7 @@ function patentForm(p = null, ownerId = null, topicId = '') {
     wide: true,
     body: `<form class="form">
       <label class="field"><span>名称</span><textarea name="title" rows="2" required>${esc(p?.title || '')}</textarea></label>
-      ${tops ? `<label class="field"><span>所属主题</span><select name="topic_id"><option value="">未分类</option>${S.topics.map((x) => `<option value="${x.id}" ${x.id === topic ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>` : ''}
+      ${tops ? `<label class="field"><span>所属主题</span><select name="topic_id"><option value="">未分类</option>${S.topics.filter((x) => joined(x.id) || x.id === topic).map((x) => `<option value="${x.id}" ${x.id === topic ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>${membersOn() ? `<em class="field-tip">${scoped() ? '只能选你已加入的主题。' : ''}归入后，同主题的成员能看到这篇的进度和文件</em>` : ''}</label>` : ''}
       <div class="form-row">
         <label class="field"><span>类型</span><select name="kind">${KINDS.map((k) => `<option ${k === (p?.kind || KINDS[0]) ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select></label>
         <label class="field"><span>撰写人</span>${ownerSel}</label>
@@ -1938,6 +1959,8 @@ const TOPIC_COLORS = ['#0b5eb2', '#b4690e', '#5f3dc4', '#0b7285', '#7f5539', '#2
 function topicForm(x = null) {
   const free = TOPIC_COLORS.find((c) => !S.topics.some((y) => y.color.toLowerCase() === c)) || TOPIC_COLORS[0];
   const color = safeColor(x?.color || free);
+  const on = topicMembers(x?.id);
+  const people = S.profiles.filter((u) => isInternal(u) && (on.has(u.id) || u.is_active) && !roleSeesAll(roleOf(u)));
   openModal({
     title: x ? '编辑主题' : '新建主题',
     body: `<form class="form">
@@ -1946,6 +1969,9 @@ function topicForm(x = null) {
       <div class="field"><span>主题色</span><div class="swatches">${TOPIC_COLORS.map((c) => `<button type="button" class="swatch" style="--tc:${c}" data-color="${c}" aria-label="颜色 ${c}"></button>`).join('')}
         <input type="color" name="color" value="${color}" title="自定义颜色" aria-label="自定义颜色"></div></div>
       ${S.agencies.length ? `<label class="field"><span>意向机构（可选，只用来预选，不会自动分配）</span>${agencySelect('default_agency_id', x?.default_agency_id)}</label>` : ''}
+      ${membersOn() ? `<div class="field"><span>主题成员</span><div class="member-picks">${people.map((u) => { const n = inTopic(x?.id).filter((p) => p.owner_id === u.id).length;
+        return `<label class="check"><input type="checkbox" name="member" value="${u.id}" ${n || on.has(u.id) ? 'checked' : ''} ${n ? 'disabled' : ''}><span>${esc(u.name)}${n ? ` <i>${n} 篇</i>` : ''}</span></label>`; }).join('') || '<span class="muted small">还没有可选的成员</span>'}</div>
+        <em class="field-tip">只有选中的人能看到这个主题的条目和文件。有条目的人自动在内；老师和管理员始终看全部，不用选</em></div>` : ''}
       ${formActions(x ? '保存' : '创建')}</form>`,
     onMount(m, close) {
       const f = m.querySelector('form');
@@ -1957,7 +1983,12 @@ function topicForm(x = null) {
         const row = { name: fd.get('name').trim(), description: fd.get('description').trim(), color: fd.get('color'),
           ...(S.agencies.length ? { default_agency_id: fd.get('default_agency_id') || null } : {}) };
         if (!row.name) { toast('请填写名称', 'error'); return false; }
-        return run(() => (x ? api.updateTopic(x.id, row) : api.addTopic({ ...row, sort_order: Math.max(0, ...S.topics.map((y) => y.sort_order)) + 1 })),
+        const picked = [...m.querySelectorAll('[name=member]:checked')].map((c) => c.value);
+        const hidden = [...on].filter((id) => !people.some((u) => u.id === id));   // 名单里没列出来的（老师、管理员）保持不变
+        return run(async () => {
+          const t = x ? await api.updateTopic(x.id, row) : await api.addTopic({ ...row, sort_order: Math.max(0, ...S.topics.map((y) => y.sort_order)) + 1 });
+          if (membersOn()) await api.setTopicMembers(x?.id || t.id, [...picked, ...hidden]);
+        },
           x ? '已保存' : `已创建「${row.name}」${S.patents.length ? '，接着点「归类条目」' : ''}`);
       });
     },
@@ -1980,6 +2011,7 @@ function topicPickForm(key) {
         <span class="spacer"></span><button type="button" class="link-btn" data-all="1">全选</button><button type="button" class="link-btn" data-all="">全不选</button></div>
       <div class="pick-list tall">${list.map((p) => pickRowHtml(p, ` · ${topicOf(p) ? `<i class="dot" style="background:${safeColor(topicOf(p).color)}"></i>${esc(topicOf(p).name)}` : '未分类'}`, false)).join('')}
         <p class="muted small" data-empty hidden>没有符合条件的条目</p></div>
+      ${membersOn() ? '<p class="share-tip">归入后，撰写人自动成为主题成员，能看到这个主题的全部条目和文件。</p>' : ''}
       ${pickActions('归类')}
     </form>`,
     onMount(m, close) {

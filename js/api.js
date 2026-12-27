@@ -1,5 +1,5 @@
-import { createSupabaseBackend } from './backend-supabase.js?v=5';
-import { createDemoBackend } from './backend-demo.js?v=5';
+import { createSupabaseBackend } from './backend-supabase.js?v=6';
+import { createDemoBackend } from './backend-demo.js?v=6';
 
 const cfg = window.APP_CONFIG;
 const forceDemo = new URLSearchParams(location.search).get('demo') === '1';

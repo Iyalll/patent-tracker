@@ -870,6 +870,20 @@ div.mc-link:hover .mc-name { color: var(--navy); }
 .tc-chips .tag { margin: 0; padding: 2px 9px; }
 .person-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; background: #fff; border: 1px solid var(--line); border-radius: 99px; padding: 2px 10px 2px 3px; white-space: nowrap; }
 .person-chip b { color: var(--accent); font-weight: 650; }
+.topic-card.locked { cursor: default; background: rgba(255, 255, 255, .62); box-shadow: none; padding-top: 14px; padding-bottom: 14px; }
+.topic-card.locked:hover { border-color: var(--line); box-shadow: none; }
+.topic-card.locked::before { opacity: .4; }
+.topic-card.locked .tc-name { font-size: 16px; color: var(--text-2); }
+.topic-card.locked .tag { margin: 0; }
+.topic-card.locked .tc-desc { margin-top: 6px; -webkit-line-clamp: 2; }
+.empty-page { text-align: center; padding: 56px 24px; }
+.empty-page b { font-size: 17px; color: var(--navy); }
+.empty-page p { margin: 8px auto; max-width: 560px; }
+.empty-page .btn { margin-top: 10px; }
+.member-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px 12px; max-height: 190px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.member-picks .check > span { display: block; }
+.member-picks i { font-style: normal; font-size: 12px; color: var(--muted); }
+.field-tip { font-style: normal; font-size: 12px; color: var(--muted); line-height: 1.6; }
 .topic-intro { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 20px 24px; margin-bottom: 16px; }
 .topic-tag { --tc: #0b5eb2; display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; font-size: 12px; line-height: 20px; color: var(--text-2); }
 .topic-tag::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: var(--tc); margin-right: 5px; }

@@ -2,8 +2,8 @@
 // 权限规则与 supabase/schema.sql 保持一致；人名、机构名均为虚构
 // config.js 里填好 SUPABASE_URL / SUPABASE_KEY 后会自动切换到真实后端
 
-const DB_KEY = 'pt_demo_db_v5';
-const SES_KEY = 'pt_demo_session_v5';
+const DB_KEY = 'pt_demo_db_v6';
+const SES_KEY = 'pt_demo_session_v6';
 
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36));
 const now = () => new Date().toISOString();
@@ -15,7 +15,7 @@ const COMMENT_KINDS = ['feedback', 'advisor', 'note'];
 const SYSTEM_KINDS = ['stage', 'assign'];
 
 const DEFAULT_ROLES = [
-  { key: 'student', label: '学生', description: '撰写自己的条目、上报进度；可查看所有人的进度（只读）',
+  { key: 'student', label: '学生', description: '撰写自己的条目、上报进度；同主题的条目只读，看不到其他主题的条目',
     can_own: true, can_comment: false, can_edit_all: false, can_manage: false, on_board: true, sort_order: 1 },
   { key: 'teacher', label: '老师 / 导师', description: '对所有条目提出批注和意见；不能修改或删除别人的条目',
     can_own: false, can_comment: true, can_edit_all: false, can_manage: false, on_board: false, sort_order: 2 },
@@ -90,13 +90,15 @@ function seed() {
     E(patents[1], 'submit', '交底书初稿提交，请老师先看一下整体思路。', 0, u1),
   ];
   patents[7].updated_at = daysAgo(1);
-  return { roles: DEFAULT_ROLES, agencies, topics, profiles, accounts, roster, settings: [{ key: 'register_code', value: '' }], patents, events, files: [], marks: [] };
+  const topic_members = [{ topic_id: t2, user_id: u2, by_item: false }];
+  patents.forEach((p) => { if (p.topic_id && !topic_members.some((m) => m.topic_id === p.topic_id && m.user_id === p.owner_id)) topic_members.push({ topic_id: p.topic_id, user_id: p.owner_id, by_item: true }); });
+  return { roles: DEFAULT_ROLES, agencies, topics, topic_members, profiles, accounts, roster, settings: [{ key: 'register_code', value: '' }], patents, events, files: [], marks: [] };
 }
 
 function load() {
   try {
     const d = JSON.parse(localStorage.getItem(DB_KEY));
-    if (d && d.profiles && d.topics) return d;
+    if (d && d.profiles && d.topic_members) return d;
   } catch { /* ignore */ }
   const d = seed();
   localStorage.setItem(DB_KEY, JSON.stringify(d));
@@ -131,7 +133,9 @@ export function createDemoBackend(cfg = {}) {
   const internal = () => activeUser(me()) && !me().agency_id;
   const myAgency = () => (activeUser(me()) ? me().agency_id : null);
   const pat = (id) => db.patents.find((p) => p.id === id);
-  const canRead = (p) => !!p && ((internal() && (!p.deleted_at || perm('edit_all')))
+  const seesAll = () => internal() && (perm('comment') || perm('edit_all') || perm('manage'));
+  const inMyTopics = (id) => !!id && db.topic_members.some((m) => m.topic_id === id && m.user_id === session.userId);
+  const canRead = (p) => !!p && ((internal() && (!p.deleted_at || perm('edit_all')) && (seesAll() || p.owner_id === session.userId || inMyTopics(p.topic_id)))
     || (!p.deleted_at && p.agency_visible && !!p.agency_id && p.agency_id === myAgency()));
   const canWrite = (p) => !!p && !p.deleted_at && (perm('edit_all') || (perm('own') && p.owner_id === session.userId));
   const canComment = (p) => !!p && !p.deleted_at && perm('comment') && canRead(p);
@@ -167,6 +171,16 @@ export function createDemoBackend(cfg = {}) {
     return t;
   };
   const needTopic = (id) => { if (id && !db.topics.some((t) => t.id === id)) throw new Error('这个主题已经不存在，请刷新'); };
+  const mayUseTopic = (id) => { needTopic(id); if (id && !seesAll() && !inMyTopics(id)) throw new Error('只能归到自己已加入的主题，需要加入请联系管理员'); };
+  // 与数据库的 join_topic 一致：归入即加入；管理员移走后，只因条目加入的人自动退出
+  const joinTopic = (p, oldTopic, oldOwner) => {
+    if (p.topic_id === oldTopic && p.owner_id === oldOwner) return;
+    const hasItem = (t, u) => db.patents.some((x) => x.topic_id === t && x.owner_id === u && !x.deleted_at);
+    if (oldTopic && (perm('manage') || perm('edit_all')) && !hasItem(oldTopic, oldOwner)) {
+      db.topic_members = db.topic_members.filter((m) => !(m.by_item && m.topic_id === oldTopic && m.user_id === oldOwner));
+    }
+    if (p.topic_id && !db.topic_members.some((m) => m.topic_id === p.topic_id && m.user_id === p.owner_id)) db.topic_members.push({ topic_id: p.topic_id, user_id: p.owner_id, by_item: true });
+  };
   const nameTaken = (name, id) => db.profiles.some((p) => p.id !== id && norm(p.name) === norm(name))
     || db.roster.some((r) => r.user_id !== id && [r.name, ...r.aliases].some((k) => norm(k) === norm(name)));
 
@@ -285,10 +299,11 @@ export function createDemoBackend(cfg = {}) {
       const known = new Set([...patents.map((p) => p.owner_id), ...events.map((e) => e.author_id), ...files.map((f) => f.uploaded_by)]);
       const profiles = [...db.profiles].sort((a, b) => a.sort_order - b.sort_order);
       return delay(clone({
-        who: { version: 4, exists: true, session: true, is_active: true, can_manage: mgr, agency_id: mine, agency_name: agencyOf(mine)?.name || null },
+        who: { version: 5, exists: true, session: true, is_active: true, can_manage: mgr, agency_id: mine, agency_name: agencyOf(mine)?.name || null },
         roles: [...db.roles].sort((a, b) => a.sort_order - b.sort_order).filter((r) => !mine || r.key === 'agency'),
         agencies: mine ? [] : db.agencies,
         topics: mine ? [] : [...db.topics].sort((a, b) => a.sort_order - b.sort_order || a.created_at.localeCompare(b.created_at)),
+        topicMembers: mine ? [] : db.topic_members.filter((m) => seesAll() || inMyTopics(m.topic_id)),
         profiles: mine ? [...profiles.filter((p) => p.agency_id === mine), ...profiles.filter((p) => !p.agency_id && known.has(p.id)).map(({ id, name }) => ({ id, name }))] : profiles,
         patents: mine ? patents.map(({ description, created_by, deleted_at, deleted_by, topic_id, ...p }) => p) : patents,
         events, files,
@@ -412,7 +427,17 @@ export function createDemoBackend(cfg = {}) {
       if (!perm('manage')) deny();
       return atomic(() => {
         db.topics = db.topics.filter((t) => t.id !== id);
+        db.topic_members = db.topic_members.filter((m) => m.topic_id !== id);
         db.patents.forEach((p) => { if (p.topic_id === id) p.topic_id = null; });
+      });
+    },
+    async setTopicMembers(topicId, userIds) {
+      if (!perm('manage')) deny('只有管理员可以设置主题成员');
+      needTopic(topicId);
+      return atomic(() => {
+        const keep = new Set([...userIds, ...db.patents.filter((p) => p.topic_id === topicId && !p.deleted_at).map((p) => p.owner_id)]);
+        db.topic_members = db.topic_members.filter((m) => m.topic_id !== topicId || keep.has(m.user_id));
+        userIds.forEach((u) => { if (!db.topic_members.some((m) => m.topic_id === topicId && m.user_id === u)) db.topic_members.push({ topic_id: topicId, user_id: u, by_item: false }); });
       });
     },
     async assignTopic(patentIds, topicId) {
@@ -420,7 +445,7 @@ export function createDemoBackend(cfg = {}) {
       needTopic(topicId);
       return atomic(() => {
         const list = db.patents.filter((p) => patentIds.includes(p.id) && !p.deleted_at && p.topic_id !== topicId);
-        list.forEach((p) => { p.topic_id = topicId; });
+        list.forEach((p) => { const old = p.topic_id; p.topic_id = topicId; joinTopic(p, old, p.owner_id); });
         return list.length;
       });
     },
@@ -493,11 +518,11 @@ export function createDemoBackend(cfg = {}) {
       if (!(perm('edit_all') || (perm('own') && data.owner_id === session.userId))) deny();
       if (data.agency_id && !perm('manage') && !perm('edit_all')) deny('合作机构由管理员分配');
       if (!validOwner(data.owner_id)) throw new Error('撰写人必须是在用的课题组成员');
-      needTopic(data.topic_id);
+      mayUseTopic(data.topic_id);
       return atomic(() => {
         const p = { id: uid(), description: '', topic_id: null, due_date: null, progress: 0, stage: cfg.STAGES?.[0]?.name || '撰写中', kind: '发明专利', agency_id: null, agency_visible: true,
           application_no: '', deleted_at: null, deleted_by: null, ...data, created_by: session.userId, created_at: now(), updated_at: now() };
-        db.patents.push(p); return p;
+        db.patents.push(p); joinTopic(p); return p;
       });
     },
     async updatePatent(id, patch) {
@@ -505,7 +530,7 @@ export function createDemoBackend(cfg = {}) {
       if (!canWrite(p)) deny();
       if ('agency_id' in patch && patch.agency_id !== p.agency_id) deny('合作机构由管理员分配');
       const next = pick(patch, ['title', 'kind', 'owner_id', 'progress', 'stage', 'due_date', 'description', 'application_no', 'agency_visible', 'topic_id']);
-      needTopic(next.topic_id);
+      if ('topic_id' in next && next.topic_id !== p.topic_id) mayUseTopic(next.topic_id);
       if (next.owner_id && next.owner_id !== p.owner_id) {
         if (!perm('edit_all')) deny('只有管理员可以更换撰写人');
         if (!validOwner(next.owner_id)) throw new Error('撰写人必须是在用的课题组成员');
@@ -514,7 +539,9 @@ export function createDemoBackend(cfg = {}) {
         if (next.owner_id && next.owner_id !== p.owner_id) changeOwner(p, next.owner_id);
         if (next.stage && next.stage !== p.stage) sysEvent(p, 'stage', `${p.stage} → ${next.stage}`);
         if (p.agency_id && 'agency_visible' in next && next.agency_visible !== p.agency_visible) sysEvent(p, 'assign', `${next.agency_visible ? '已开放给 ' : '暂停开放给 '}${agencyOf(p.agency_id).name}`, 'internal');
+        const oldTopic = p.topic_id;
         Object.assign(p, next, Object.keys(next).some((k) => k !== 'topic_id' && k !== 'agency_visible') ? { updated_at: now() } : {});
+        joinTopic(p, oldTopic, p.owner_id);
       });
     },
     async trashPatent(id) {
@@ -523,7 +550,7 @@ export function createDemoBackend(cfg = {}) {
     },
     async restorePatent(id) {
       if (!perm('edit_all')) deny('只有管理员可以恢复条目');
-      return atomic(() => { Object.assign(pat(id), { deleted_at: null, deleted_by: null }); });
+      return atomic(() => { Object.assign(pat(id), { deleted_at: null, deleted_by: null }); joinTopic(pat(id)); });
     },
     async purgePatent(id) {
       if (!perm('edit_all') || !pat(id)?.deleted_at) deny();
@@ -622,6 +649,7 @@ export function createDemoBackend(cfg = {}) {
       else if (at > m.seen_at) m.seen_at = at;
     }
     p.owner_id = to;
+    joinTopic(p, p.topic_id, from);
     sysEvent(p, 'assign', `撰写人：${nameOf(from)} → ${nameOf(to)}`, 'internal');
   }
 }

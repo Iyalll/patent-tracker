@@ -316,12 +316,13 @@ export function createSupabaseBackend(cfg) {
       if (reject) { save(null); throw new AuthError(reject); }
 
       const partner = !!who.agency_id;   // 代理机构：只有必要字段，条目和人名走专用接口
-      const [roles, profiles, people, agencies, topics, patents, events, files, roster, settings, marks] = await Promise.all([
+      const [roles, profiles, people, agencies, topics, topicMembers, patents, events, files, roster, settings, marks] = await Promise.all([
         rest('roles?select=*&order=sort_order.asc,created_at.asc'),
         restAll('profiles?select=*&order=created_at.asc,id.asc'),
         partner ? rpc('partner_people') : [],
         partner ? [] : rest('agencies?select=*&order=sort_order.asc,created_at.asc'),
         partner || !(who.version >= 4) ? [] : rest('topics?select=*&order=sort_order.asc,created_at.asc'),
+        partner || !(who.version >= 5) ? [] : restAll('topic_members?select=topic_id,user_id&order=topic_id.asc,user_id.asc', (m) => `${m.topic_id}:${m.user_id}`),
         partner ? rpc('partner_patents') : restAll('patents?select=*&order=created_at.asc,id.asc'),
         restAll('events?select=*&order=created_at.asc,id.asc'),
         restAll('files?select=*&order=created_at.asc,id.asc'),
@@ -330,7 +331,7 @@ export function createSupabaseBackend(cfg) {
         restAll('notice_marks?select=user_id,patent_id,lane,seen_at&order=user_id.asc,patent_id.asc,lane.asc', (m) => `${m.user_id}:${m.patent_id}:${m.lane}`),
       ]);
       return {
-        who, roles, agencies, topics, patents, roster, settings, marks,
+        who, roles, agencies, topics, topicMembers, patents, roster, settings, marks,
         profiles: [...profiles, ...people].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)),
         events: events.sort(byTimeDesc),
         files: files.reverse(),
@@ -389,6 +390,7 @@ export function createSupabaseBackend(cfg) {
     async deleteTopic(id) {
       one(await rest(`topics?id=eq.${id}`, { method: 'DELETE' }), '删除主题');
     },
+    setTopicMembers(topicId, userIds) { return rpc('set_topic_members', { p_topic: topicId, p_users: userIds }); },
     assignTopic(patentIds, topicId) { return rpc('assign_topic', { pids: patentIds, p_topic: topicId }); },
 
     // ---- 设置 ----

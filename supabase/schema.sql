@@ -1,5 +1,5 @@
 -- =====================================================================
---  专利进度看板 · Supabase 数据库初始化 / 升级脚本（v4：研究主题 + 多代理机构隔离）
+--  专利进度看板 · Supabase 数据库初始化 / 升级脚本（v5：按主题限定可见范围 + 多代理机构隔离）
 --  用法：Supabase 控制台 → SQL Editor → New query → 粘贴全部 → Run
 --  可重复执行：新项目直接建表；旧版本会自动迁移，不会清空数据
 --
@@ -8,7 +8,9 @@
 --    代理机构成员（agency_id 非空）只能看「分配给本机构、且已开放」的条目，
 --                                  并且只能看其中标为「对外共享」的记录和文件；
 --                                  只能提意见 / 备注 / 传文件，不能改条目；看不到主题
---    主题由管理员创建；条目归到哪个主题，撰写人本人和管理员都能选
+--    课题组成员：管理员、老师（有「可审核」「可修改所有」「管理」之一）看全部；
+--                其他人只看得到自己的条目，以及自己所在主题里的条目（只读，可下载文件）
+--    主题和主题成员由管理员定；撰写人只能把自己的条目归到已加入的主题，防止自己挂一篇进去就看到整个主题
 --    账号停用、机构停用、会话被踢出  旧令牌立即什么都读不到
 -- =====================================================================
 
@@ -27,7 +29,7 @@ begin
   for r in
     select schemaname, tablename, policyname from pg_policies
     where (schemaname = 'public' and tablename in
-            ('roles','agencies','topics','profiles','roster','app_settings','patents','events','files','notice_marks'))
+            ('roles','agencies','topics','topic_members','profiles','roster','app_settings','patents','events','files','notice_marks'))
        or (schemaname = 'storage' and tablename = 'objects'
             and (coalesce(qual, '') || coalesce(with_check, '')) like '%patent-files%')
   loop
@@ -40,7 +42,7 @@ begin
     where not t.tgisinternal and n.nspname = 'public'
       and t.tgname in ('guard_profile_update','profiles_keep_manager','roles_keep_manager','patents_touch',
                        'guard_event_update','guard_file_update',
-                       'pt_guard','pt_touch','pt_log_stage','pt_agency_changed','pt_owner_changed','pt_keep_manager','pt_keep_name')
+                       'pt_guard','pt_touch','pt_log_stage','pt_agency_changed','pt_owner_changed','pt_keep_manager','pt_keep_name','pt_join_topic')
   loop
     execute format('drop trigger %I on public.%I', r.tgname, r.relname);
   end loop;
@@ -75,7 +77,7 @@ create table if not exists public.roles (
 );
 
 insert into public.roles (key, label, description, can_own, can_comment, can_edit_all, can_manage, on_board, sort_order) values
-  ('student', '学生',        '撰写自己的条目、上报进度；可查看所有人的进度（只读）',             true,  false, false, false, true,  1),
+  ('student', '学生',        '撰写自己的条目、上报进度；同主题的条目只读，看不到其他主题的条目', true,  false, false, false, true,  1),
   ('teacher', '老师 / 导师', '对所有条目提出批注和意见；不能修改或删除别人的条目',               false, true,  false, false, false, 2),
   ('admin',   '管理员',      '管理账号、名单、合作机构、角色；可修改所有条目',                   true,  true,  true,  true,  true,  3),
   ('agency',  '代理机构',    '只能看到交给本机构的条目，可提意见、传文件；看不到其他条目和人员', false, true,  false, false, false, 9)
@@ -84,6 +86,9 @@ on conflict (key) do nothing;
 -- 旧版把导师和专利中心混在同一个角色里，现在拆开（只改没被手动改过的默认名称）
 update public.roles set label = '老师 / 导师', description = '对所有条目提出批注和意见；不能修改或删除别人的条目'
 where key = 'teacher' and label = '老师 / 专利中心';
+
+update public.roles set description = '撰写自己的条目、上报进度；同主题的条目只读，看不到其他主题的条目'
+where key = 'student' and description = '撰写自己的条目、上报进度；可查看所有人的进度（只读）';
 
 -- 「代理机构」角色永远不能带撰写 / 修改所有 / 管理权限
 update public.roles set can_own = false, can_edit_all = false, can_manage = false, on_board = false
@@ -207,6 +212,19 @@ alter table public.patents add column if not exists topic_id uuid;              
 alter table public.patents drop constraint if exists patents_topic_id_fkey;
 alter table public.patents add constraint patents_topic_id_fkey foreign key (topic_id) references public.topics(id) on delete set null;
 create index if not exists patents_topic_idx on public.patents(topic_id);
+
+-- 主题成员：决定能不能看到这个主题里别人的条目。在主题里有条目的人一定是成员
+create table if not exists public.topic_members (
+  topic_id uuid not null references public.topics(id) on delete cascade,
+  user_id  uuid not null references public.profiles(id) on delete cascade,
+  by_item  boolean not null default false,   -- 因为有条目而自动加入的；条目被管理员移走后自动退出
+  primary key (topic_id, user_id)
+);
+create index if not exists topic_members_user_idx on public.topic_members(user_id);
+insert into public.topic_members (topic_id, user_id, by_item)
+select distinct p.topic_id, p.owner_id, true from public.patents p
+where p.topic_id is not null and p.deleted_at is null
+on conflict do nothing;
 
 -- ---------- 7. 进展记录 ----------
 create table if not exists public.events (
@@ -386,12 +404,29 @@ as $$
     where p.id = auth.uid()), false);
 $$;
 
+-- 看全部条目的人：管理员、老师
+create or replace function private.sees_all()
+returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select private.is_internal() and (private.perm('comment') or private.perm('edit_all') or private.perm('manage'));
+$$;
+
+-- 我加入的主题
+create or replace function private.my_topics()
+returns setof uuid
+language sql stable security definer set search_path = ''
+as $$
+  select m.topic_id from public.topic_members m where m.user_id = auth.uid() and private.is_internal();
+$$;
+
 create or replace function private.can_read_patent(pid uuid)
 returns boolean
 language sql stable security definer set search_path = ''
 as $$
   select exists (select 1 from public.patents p where p.id = pid and (
-    (private.is_internal() and (p.deleted_at is null or private.perm('edit_all')))
+    (private.is_internal() and (p.deleted_at is null or private.perm('edit_all'))
+      and (private.sees_all() or p.owner_id = auth.uid() or p.topic_id in (select private.my_topics())))
     or (p.deleted_at is null and p.agency_visible and p.agency_id = private.my_agency_id())));
 $$;
 
@@ -677,6 +712,14 @@ begin
   if (tg_op = 'INSERT' or new.owner_id is distinct from old.owner_id) and not private.is_valid_owner(new.owner_id) then
     raise exception '撰写人必须是在用的课题组成员';
   end if;
+  if new.topic_id is not null and (tg_op = 'INSERT' or new.topic_id is distinct from old.topic_id) then
+    if not exists (select 1 from public.topics t where t.id = new.topic_id) then
+      raise exception '这个主题已经不存在，请刷新';
+    end if;
+    if not private.sees_all() and new.topic_id not in (select private.my_topics()) then
+      raise exception '只能归到自己已加入的主题，需要加入请联系管理员';
+    end if;
+  end if;
   return new;
 end;
 $$;
@@ -692,6 +735,33 @@ end;
 $$;
 create trigger pt_touch before update of title, kind, owner_id, progress, stage, due_date, description, application_no on public.patents
   for each row execute function private.touch_updated_at();
+
+-- 归到主题的条目，撰写人自动成为主题成员；管理员把条目移走（或换撰写人）后，只因为这篇才加入的人自动退出。
+-- 撰写人自己移动条目时不退出，否则移错了就再也选不回来
+create or replace function private.join_topic()
+returns trigger
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if tg_op = 'UPDATE' then
+    if new.topic_id is not distinct from old.topic_id and new.owner_id = old.owner_id
+       and new.deleted_at is not distinct from old.deleted_at then return null; end if;
+    if old.topic_id is not null and (private.perm('manage') or private.perm('edit_all')) then
+      delete from public.topic_members m
+      where m.topic_id = old.topic_id and m.user_id = old.owner_id and m.by_item
+        and not exists (select 1 from public.patents p
+                        where p.topic_id = old.topic_id and p.owner_id = old.owner_id and p.deleted_at is null);
+    end if;
+  end if;
+  if new.topic_id is not null and new.deleted_at is null then
+    insert into public.topic_members (topic_id, user_id, by_item) values (new.topic_id, new.owner_id, true)
+    on conflict do nothing;
+  end if;
+  return null;
+end;
+$$;
+create trigger pt_join_topic after insert or update of topic_id, owner_id, deleted_at on public.patents
+  for each row execute function private.join_topic();
 
 -- 阶段每次变化都自动留一条记录：谁、什么时候、从哪改到哪。审核人的提醒也靠它
 create or replace function private.log_stage()
@@ -933,16 +1003,17 @@ on conflict (id) do nothing;
 -- =====================================================================
 --  行级权限（RLS）
 -- =====================================================================
-revoke all on public.roles, public.agencies, public.topics, public.profiles, public.roster, public.app_settings,
+revoke all on public.roles, public.agencies, public.topics, public.topic_members, public.profiles, public.roster, public.app_settings,
               public.patents, public.events, public.files, public.notice_marks from anon, authenticated;
 -- 新版 Supabase 对新建的表不再默认授权，登录用户和账号服务（service_role）都要显式授予
-grant select, insert, update, delete on public.roles, public.agencies, public.topics, public.profiles, public.roster, public.app_settings,
+grant select, insert, update, delete on public.roles, public.agencies, public.topics, public.topic_members, public.profiles, public.roster, public.app_settings,
               public.patents, public.events, public.files, public.notice_marks to authenticated, service_role;
 grant usage on schema public to authenticated, service_role;
 
 alter table public.roles        enable row level security;
 alter table public.agencies     enable row level security;
 alter table public.topics       enable row level security;
+alter table public.topic_members enable row level security;
 alter table public.profiles     enable row level security;
 alter table public.roster       enable row level security;
 alter table public.app_settings enable row level security;
@@ -965,11 +1036,15 @@ create policy agencies_select on public.agencies for select to authenticated
 create policy agencies_write on public.agencies for all to authenticated
   using ((select private.perm('manage'))) with check ((select private.perm('manage')));
 
--- 主题：只有课题组能读，只有管理员能建、改、删
+-- 主题：名称和说明课题组都能读；只有管理员能建、改、删
 create policy topics_select on public.topics for select to authenticated
   using ((select private.is_internal()));
 create policy topics_write on public.topics for all to authenticated
   using ((select private.perm('manage'))) with check ((select private.perm('manage')));
+
+-- 主题成员：只看得到自己所在主题的名单；增减走 set_topic_members()，不开放直接写
+create policy topic_members_select on public.topic_members for select to authenticated using (
+  (select private.sees_all()) or topic_id in (select private.my_topics()));
 
 -- 成员：课题组可读全部；代理只看得到同机构同事（合作条目的撰写人通过 partner_people 返回姓名）
 create policy profiles_select on public.profiles for select to authenticated
@@ -984,9 +1059,11 @@ create policy roster_manage on public.roster for all to authenticated
 create policy settings_manage on public.app_settings for all to authenticated
   using ((select private.perm('manage'))) with check ((select private.perm('manage')));
 
--- 条目：代理机构不能直接读这张表（「说明」里常有课题、合作单位等内部信息），改用 partner_patents() 拿必要字段
+-- 条目：管理员、老师看全部；其他成员看自己的和所在主题的。记录、文件、已读标记都跟着条目走。
+-- 代理机构不能直接读这张表（「说明」里常有课题、合作单位等内部信息），改用 partner_patents() 拿必要字段
 create policy patents_select on public.patents for select to authenticated using (
-  (select private.is_internal()) and (deleted_at is null or (select private.perm('edit_all'))));
+  (select private.is_internal()) and (deleted_at is null or (select private.perm('edit_all')))
+  and ((select private.sees_all()) or owner_id = (select auth.uid()) or topic_id in (select private.my_topics())));
 create policy patents_insert on public.patents for insert to authenticated with check (
   (select private.perm('edit_all')) or ((select private.perm('own')) and owner_id = (select auth.uid())));
 create policy patents_update on public.patents for update to authenticated
@@ -1116,7 +1193,7 @@ returns jsonb
 language sql stable security definer set search_path = ''
 as $$
   select jsonb_build_object(
-    'version', 4, 'exists', p.id is not null, 'session', private.session_alive(),
+    'version', 5, 'exists', p.id is not null, 'session', private.session_alive(),
     'is_active', coalesce(p.is_active and coalesce(a.is_active, true), false),
     'can_manage', private.perm('manage'),
     'agency_id', p.agency_id, 'agency_name', a.name)
@@ -1259,6 +1336,24 @@ begin
   where id = any (pids) and deleted_at is null and topic_id is distinct from p_topic;
   get diagnostics n = row_count;
   return n;
+end;
+$$;
+
+-- 设置主题成员（整份名单）。在主题里有条目的人始终保留
+create or replace function public.set_topic_members(p_topic uuid, p_users uuid[])
+returns integer
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  if not private.perm('manage') then raise exception '只有管理员可以设置主题成员'; end if;
+  if not exists (select 1 from public.topics t where t.id = p_topic) then raise exception '这个主题已经不存在，请刷新'; end if;
+  delete from public.topic_members m
+  where m.topic_id = p_topic and m.user_id <> all (coalesce(p_users, '{}'))
+    and not exists (select 1 from public.patents p where p.topic_id = p_topic and p.owner_id = m.user_id and p.deleted_at is null);
+  insert into public.topic_members (topic_id, user_id)
+  select p_topic, p.id from public.profiles p where p.id = any (p_users) and p.agency_id is null
+  on conflict do nothing;
+  return (select count(*) from public.topic_members m where m.topic_id = p_topic);
 end;
 $$;
 
@@ -1415,14 +1510,14 @@ grant  execute on all functions in schema private to authenticated, service_role
 revoke execute on function
   public.whoami(), public.partner_patents(), public.partner_people(), public.mark_seen(uuid[], text),
   public.add_record(uuid, text, text, date, text, uuid[], jsonb, jsonb), public.trash_patent(uuid), public.restore_patent(uuid),
-  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_account_agency(uuid, uuid, text),
+  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_topic_members(uuid, uuid[]), public.set_account_agency(uuid, uuid, text),
   public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage(),
   public.revoke_user_sessions(uuid), public.resolve_login(text, boolean), public.hit_rate_limit(text, integer, integer)
 from public, anon, authenticated;
 grant execute on function
   public.whoami(), public.partner_patents(), public.partner_people(), public.mark_seen(uuid[], text),
   public.add_record(uuid, text, text, date, text, uuid[], jsonb, jsonb), public.trash_patent(uuid), public.restore_patent(uuid),
-  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_account_agency(uuid, uuid, text),
+  public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_topic_members(uuid, uuid[]), public.set_account_agency(uuid, uuid, text),
   public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage()
 to authenticated;
 grant execute on function
