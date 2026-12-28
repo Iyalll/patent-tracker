@@ -2,7 +2,7 @@
 // 权限规则与 supabase/schema.sql 保持一致；人名、机构名均为虚构
 // config.js 里填好 SUPABASE_URL / SUPABASE_KEY 后会自动切换到真实后端
 
-const DB_KEY = 'pt_demo_db_v7';
+const DB_KEY = 'pt_demo_db_v8';
 const SES_KEY = 'pt_demo_session_v7';
 
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36));
@@ -90,14 +90,15 @@ function seed() {
   patents[7].updated_at = daysAgo(1);
   const topic_members = [{ topic_id: t2, user_id: u2, by_item: false, is_lead: false }, { topic_id: t3, user_id: u3, by_item: false, is_lead: true }];   // 王五是「联合决策」的负责人
   const requests = [{ id: uid(), kind: 'join', user_id: u2, topic_id: t3, name: '', description: '', reason: '我这篇的阈值方法和这个方向有关，想参考一下', status: 'pending', reply: '', decided_by: null, decided_at: null, seen_at: null, created_at: daysAgo(1) }];
+  const signups = [{ id: uid(), name: '孙七', username: 'sunqi', reason: '2026 级硕士，跟陈老师做健康预测', password: '123456', status: 'pending', reply: '', created_at: daysAgo(1) }];
   patents.forEach((p) => { if (p.topic_id && !topic_members.some((m) => m.topic_id === p.topic_id && m.user_id === p.owner_id)) topic_members.push({ topic_id: p.topic_id, user_id: p.owner_id, by_item: true, is_lead: false }); });
-  return { roles: DEFAULT_ROLES, agencies, topics, topic_members, requests, profiles, accounts, roster, settings: [{ key: 'register_code', value: '' }], patents, events, files: [], marks: [] };
+  return { roles: DEFAULT_ROLES, agencies, topics, topic_members, requests, signups, profiles, accounts, roster, settings: [{ key: 'register_code', value: '' }], patents, events, files: [], marks: [] };
 }
 
 function load() {
   try {
     const d = JSON.parse(localStorage.getItem(DB_KEY));
-    if (d && d.profiles && d.requests) return d;
+    if (d && d.profiles && d.requests && d.signups) return d;
   } catch { /* ignore */ }
   const d = seed();
   localStorage.setItem(DB_KEY, JSON.stringify(d));
@@ -156,6 +157,7 @@ export function createDemoBackend(cfg = {}) {
   const validOwner = (id) => { const p = db.profiles.find((x) => x.id === id); return !!p && p.is_active && !p.agency_id && (roleOf(p).can_own || roleOf(p).can_edit_all); };
   const managerLeft = () => db.profiles.some((p) => p.is_active && roleOf(p).can_manage);
   const needManager = () => { if (!managerLeft()) throw new Error('至少需要保留一位在用的、拥有「管理」权限的成员'); };
+  const canApply = (msg) => Object.assign(new Error(msg), { raw: { can_apply: true } });
   const findRoster = (name) => db.roster.filter((r) => norm(r.name) === norm(name) || r.aliases.some((a) => norm(a) === norm(name)));
 
   const defaultVisibility = (p, kind) => (myAgency() ? 'shared' : kind === 'note' ? 'internal' : p.agency_id && p.agency_visible ? 'shared' : 'internal');
@@ -237,7 +239,11 @@ export function createDemoBackend(cfg = {}) {
         const ids = new Set([...findRoster(name).map((r) => r.user_id), ...db.profiles.filter((p) => norm(p.name) === norm(name)).map((p) => p.id)].filter(Boolean));
         if (ids.size === 1) a = db.accounts.find((x) => ids.has(x.userId));
       }
-      if (!a || a.password !== password) throw new Error('用户名或密码错误');
+      if (!a || a.password !== password) {
+        const q = db.signups.filter((x) => x.status !== 'approved' && [x.username, norm(x.name)].includes(norm(name)) && x.password === password).pop();
+        if (q) throw Object.assign(new Error(q.status === 'pending' ? '你的注册申请还在等管理员处理' : `你的注册申请没有通过${q.reply ? `：${q.reply}` : ''}`), { raw: { signup: q.status } });
+        throw new Error('用户名或密码错误');
+      }
       session = { userId: a.userId, email: `${a.username}@demo` };
       localStorage.setItem(SES_KEY, JSON.stringify(session));
       return delay();
@@ -250,7 +256,7 @@ export function createDemoBackend(cfg = {}) {
       persist(); return delay();
     },
 
-    async registrationInfo() { return delay({ code_required: !!db.settings.find((s) => s.key === 'register_code')?.value, version: 5 }); },
+    async registrationInfo() { return delay({ code_required: !!db.settings.find((s) => s.key === 'register_code')?.value, version: 6 }); },
 
     async checkName(name, code = '') {
       const need = db.settings.find((s) => s.key === 'register_code')?.value;
@@ -267,12 +273,48 @@ export function createDemoBackend(cfg = {}) {
       const need = db.settings.find((s) => s.key === 'register_code')?.value;
       if (need && String(code || '').trim() !== need) throw new Error('注册码不正确');
       const hits = findRoster(name);
-      if (!hits.length) throw new Error('名单中没有这个姓名，请联系管理员添加');
+      if (!hits.length) throw canApply('名单中没有这个姓名，请联系管理员添加');
       if (hits.length > 1) throw new Error('这个姓名匹配到多条名单记录，请联系管理员');
       if (hits[0].user_id) throw new Error('这个姓名已经注册过账号；忘记密码请联系管理员重置');
-      if (hits[0].locked || hits[0].agency_id) throw new Error('这个姓名不能自助注册，请联系管理员开通账号');
+      if (hits[0].locked || hits[0].agency_id) throw canApply('这个姓名不能自助注册，请联系管理员开通账号');
       const u = await atomic(() => createAccount(hits[0], username, password));
       await this.signIn(u, password);
+    },
+
+    async submitSignup({ name, username, password, code, reason = '' }) {
+      const need = db.settings.find((s) => s.key === 'register_code')?.value;
+      if (need && String(code || '').trim() !== need) throw new Error('注册码不正确');
+      name = name.trim(); username = norm(username);
+      if (!/^[a-z0-9][a-z0-9._-]{1,31}$/.test(username)) throw new Error('用户名只能用小写字母、数字和 . _ -，2～32 位，且以字母或数字开头');
+      if (!password || password.length < 6) throw new Error('密码至少 6 位');
+      const hits = findRoster(name);
+      if (hits.length > 1) throw new Error('这个姓名匹配到多条名单记录，请联系管理员');
+      if (hits[0]?.user_id) throw new Error('这个姓名已经注册过账号；忘记密码请联系管理员重置');
+      if (hits[0] && !hits[0].locked && !hits[0].agency_id) throw new Error('这个姓名已经在名单里，直接注册就行');
+      const open = db.signups.filter((x) => x.status === 'pending');
+      if (open.some((x) => norm(x.name) === norm(name))) throw new Error('这个姓名已经提交过申请，请等管理员处理');
+      if (open.some((x) => x.username === username) || db.accounts.some((a) => a.username === username)) throw new Error('该用户名已被占用，请换一个');
+      return atomic(() => {
+        db.signups = db.signups.filter((x) => x.status === 'pending' || (norm(x.name) !== norm(name) && x.username !== username));
+        db.signups.push({ id: uid(), name, username, password, reason: reason.trim(), status: 'pending', reply: '', created_at: now() });
+        return { ok: true, username };
+      });
+    },
+    async approveSignup(id, { name, role, agency_id = null }) {
+      if (!perm('manage')) deny('只有管理员可以处理注册申请');
+      const q = db.signups.find((x) => x.id === id && x.status === 'pending');
+      if (!q) throw new Error('这条申请已经处理过了，请刷新');
+      const d = await this.adminCreateAccount({ name: name || q.name, role, agency_id, username: q.username, password: q.password });
+      atomic(() => { const x = db.signups.find((y) => y.id === id); x.status = 'approved'; delete x.password; });
+      return d;
+    },
+    async rejectSignup(id, reply = '') {
+      if (!perm('manage')) deny('只有管理员可以处理注册申请');
+      return atomic(() => {
+        const q = db.signups.find((x) => x.id === id && x.status === 'pending');
+        if (!q) throw new Error('这条申请已经处理过了，请刷新');
+        Object.assign(q, { status: 'rejected', reply: reply.trim() });
+      });
     },
 
     async adminCreateAccount({ name, aliases = [], role, agency_id = null, roster_id, username, password }) {
@@ -314,11 +356,12 @@ export function createDemoBackend(cfg = {}) {
       const known = new Set([...patents.map((p) => p.owner_id), ...events.map((e) => e.author_id), ...files.map((f) => f.uploaded_by)]);
       const profiles = [...db.profiles].sort((a, b) => a.sort_order - b.sort_order);
       return delay(clone({
-        who: { version: 6, exists: true, session: true, is_active: true, can_manage: mgr, agency_id: mine, agency_name: agencyOf(mine)?.name || null },
+        who: { version: 7, exists: true, session: true, is_active: true, can_manage: mgr, agency_id: mine, agency_name: agencyOf(mine)?.name || null },
         roles: [...db.roles].sort((a, b) => a.sort_order - b.sort_order).filter((r) => !mine || r.key === 'agency'),
         agencies: mine ? [] : db.agencies,
         topics: mine ? [] : [...db.topics].sort((a, b) => a.sort_order - b.sort_order || a.created_at.localeCompare(b.created_at)),
         topicMembers: mine ? [] : db.topic_members.filter((m) => seesAll() || inMyTopics(m.topic_id)),
+        signups: mgr ? db.signups.filter((x) => x.status === 'pending').map(({ password, ...x }) => x) : [],
         requests: mine ? [] : db.requests.filter((r) => (r.status === 'pending' || !r.seen_at) && (r.user_id === session.userId || mgr || (r.kind === 'join' && leads(r.topic_id)))),
         profiles: mine ? [...profiles.filter((p) => p.agency_id === mine), ...profiles.filter((p) => !p.agency_id && known.has(p.id)).map(({ id, name }) => ({ id, name }))] : profiles,
         patents: mine ? patents.map(({ description, created_by, deleted_at, deleted_by, topic_id, ...p }) => p) : patents,

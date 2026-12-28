@@ -1,11 +1,13 @@
 // =====================================================================
-//  Supabase Edge Function: account（v5）
+//  Supabase Edge Function: account（v6）
 //  负责所有「需要管理员密钥」的账号操作（密钥只存在 Supabase 服务器上，不会出现在网页里）：
 //    info       （公开）是否需要注册码、服务版本
 //    check      （公开）姓名 / 别名能不能注册；设了注册码时必须先给对注册码才回答，防止外人试出名单
 //    register   （公开）名单内的课题组成员自助注册：姓名 + 用户名 + 密码（+ 注册码）
+//    signup     （公开）不在名单里的人提交注册申请，管理员通过前不会产生账号
 //    login      （公开）用姓名 / 别名登录：解析和验证都在服务端完成，不对外返回用户名
 //    create     （管理员；主题负责人限给自己建的机构开账号）直接创建账号，姓名不在名单中会自动加入名单；代理机构的账号只能走这里
+//    approve_signup （管理员）通过注册申请：加入名单，并用对方申请时设的密码建好账号
 //    reset      （管理员）重置某个成员的密码，并踢出该账号已有的登录
 //
 //  部署：Supabase 控制台 → Edge Functions → account → Code，用本文件全部内容替换 → Deploy
@@ -19,7 +21,7 @@
 //    ALLOWED_ORIGINS   只允许哪些网站调用，多个用逗号分隔，例如 https://xxx.github.io（不带结尾斜杠和路径）
 // =====================================================================
 
-const VERSION = 5;
+const VERSION = 6;
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? Deno.env.get('SERVICE_ROLE_KEY') ?? '';
 const EMAIL_DOMAIN = Deno.env.get('EMAIL_DOMAIN') ?? 'team.local';
@@ -29,9 +31,11 @@ const BAD_LOGIN = '用户名或密码错误';
 
 class Fail extends Error {
   status: number;
-  constructor(msg: string, status = 400) {
+  extra: Record<string, unknown>;   // 一并返回给网页的附加信息
+  constructor(msg: string, status = 400, extra: Record<string, unknown> = {}) {
     super(msg);
     this.status = status;
+    this.extra = extra;
   }
 }
 
@@ -124,6 +128,14 @@ async function findRoster(name: unknown): Promise<Roster[]> {
   return all.filter((r) => norm(r.name) === n || (r.aliases ?? []).some((a) => norm(a) === n));
 }
 
+// 不能自助注册、但可以提交申请的名单记录：账号被删后锁定的、代理机构的
+const needsApproval = (r: Roster) => r.locked || !!r.agency_id;
+
+const oldDb = (e: unknown): never => {
+  if ((e as Fail).status === 404) throw new Fail('数据库还是旧版，请管理员在 Supabase 的 SQL Editor 运行最新的 schema.sql', 409);
+  throw e;
+};
+
 async function registerCode(): Promise<string> {
   const rows = await call('/rest/v1/app_settings?select=value&key=eq.register_code');
   return String(rows?.[0]?.value ?? '').trim();
@@ -155,21 +167,76 @@ function checkPassword(pw: unknown) {
   if (typeof pw !== 'string' || pw.length < 6) throw new Fail('密码至少 6 位');
 }
 
-async function createUser(username: string, password: string, name: string, rosterId: string, byAdmin: boolean) {
+type Secret = { password: string } | { password_hash: string };   // 注册申请只存了密码的加密值
+async function createUser(username: string, secret: Secret, name: string, rosterId: string, byAdmin: boolean, signupId = '') {
   try {
     return await call('/auth/v1/admin/users', {
       method: 'POST',
       body: JSON.stringify({
         email: `${username}@${EMAIL_DOMAIN}`,
-        password,
+        ...secret,
         email_confirm: true,
-        user_metadata: { name, roster_id: rosterId, by_admin: byAdmin },
+        user_metadata: { name, roster_id: rosterId, by_admin: byAdmin, ...(signupId ? { signup_id: signupId } : {}) },
       }),
     });
   } catch (e) {
     const msg = (e as Error).message;
     if (/already|exists|registered/i.test(msg)) throw new Fail('该用户名已被占用，请换一个');
     if (/database error/i.test(msg)) throw new Fail('创建失败：这条名单记录可能刚刚被注册或锁定，请刷新后重试', 409);
+    throw e;
+  }
+}
+
+// 建账号（管理员建号、负责人给机构开号、通过注册申请共用）：身份取自 body.role / agencyId，名单里没有这个人就自动加上
+async function openAccount({ name, username, agencyId, isManager, body, secret, signupId = '' }: {
+  name: string; username: string; agencyId: string | null; isManager: boolean; body: any; secret: Secret; signupId?: string;
+}) {
+  const role = agencyId ? 'agency' : String(body.role ?? 'student');
+  if (!agencyId && role === 'agency') throw new Fail('请选择归属的合作机构');
+  if (agencyId) {
+    if (!UUID_RE.test(agencyId)) throw new Fail('合作机构不存在');
+    const rows = await call(`/rest/v1/agencies?select=id,is_active&id=eq.${agencyId}`);
+    if (!rows?.[0]?.is_active) throw new Fail('合作机构不存在或已停用');
+  }
+  const validRoles = await call(`/rest/v1/roles?select=key&key=eq.${encodeURIComponent(role)}`);
+  if (!Array.isArray(validRoles) || !validRoles.length) throw new Fail('角色不存在');
+  const aliases: string[] = Array.isArray(body.aliases) ? body.aliases.map((a: unknown) => String(a).trim()).filter(Boolean) : [];
+
+  let hits: Roster[];
+  if (isManager && body.roster_id && UUID_RE.test(String(body.roster_id))) {
+    hits = await call(`/rest/v1/roster?select=${ROSTER_COLS}&id=eq.${body.roster_id}`);
+    if (!hits.length) throw new Fail('这条名单记录已经不存在，请刷新');
+  } else hits = await findRoster(name);
+  if (hits.length > 1) throw new Fail('这个姓名匹配到多条名单记录，请先在名单里处理');
+  const prev = hits[0];
+  if (prev?.user_id) throw new Fail('这个姓名已经有账号了');
+  // 负责人不能借建号改动名单里已有的人（比如把还没注册的同学变成机构账号）
+  if (prev && !isManager && prev.agency_id !== agencyId) throw new Fail('这个姓名已经在名单里，请换一个或联系管理员');
+
+  // 名单里已有这个人：更新身份、并入新填的别名、解除锁定；没有则新增。建号失败时恢复原状
+  let entry: Roster;
+  let undo: () => Promise<unknown>;
+  if (prev) {
+    const had = new Set((prev.aliases ?? []).map(norm));
+    const merged = [...(prev.aliases ?? []), ...aliases.filter((a) => !had.has(norm(a)) && norm(a) !== norm(prev.name))];
+    const patch = (row: Record<string, unknown>) =>
+      call(`/rest/v1/roster?id=eq.${prev.id}`, { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify(row) });
+    await patch({ role, agency_id: agencyId, aliases: merged, locked: false });
+    entry = prev;
+    undo = () => patch({ role: prev.role, agency_id: prev.agency_id, aliases: prev.aliases ?? [], locked: prev.locked });
+  } else {
+    const rows = await call('/rest/v1/roster', {
+      method: 'POST',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify({ name, aliases, role, agency_id: agencyId }),
+    });
+    entry = rows[0];
+    undo = () => call(`/rest/v1/roster?id=eq.${entry.id}`, { method: 'DELETE' });
+  }
+  try {
+    await createUser(username, secret, entry.name, entry.id, true, signupId);
+  } catch (e) {
+    await undo().catch(() => {});
     throw e;
   }
 }
@@ -191,7 +258,7 @@ async function handle(req: Request, body: any) {
     if (!hits.length) return { status: 'not_found' };
     if (hits.length > 1) return { status: 'ambiguous' };
     if (hits[0].user_id) return { status: 'taken', name: hits[0].name };
-    if (hits[0].locked || hits[0].agency_id) return { status: 'admin_only' };
+    if (needsApproval(hits[0])) return { status: 'admin_only' };
     return { status: 'ok', name: hits[0].name };
   }
 
@@ -219,6 +286,10 @@ async function handle(req: Request, body: any) {
       else if (r.status >= 500) throw new Fail('登录服务暂时不可用，请稍后再试', 502);
     }
     if (!session) {
+      const apply: any = await rpc('signup_status', { p_login: login, p_password: password }).catch(() => null);
+      if (apply) {
+        throw new Fail(apply.status === 'pending' ? '你的注册申请还在等管理员处理' : `你的注册申请没有通过${apply.reply ? `：${apply.reply}` : ''}`, 403, { signup: apply.status });
+      }
       // 名字不存在和密码错误的回答、耗时都一样，看不出名单里有没有这个人
       await new Promise((done) => setTimeout(done, Math.max(0, 1000 - (Date.now() - started))));
       throw new Fail(BAD_LOGIN);
@@ -242,11 +313,11 @@ async function handle(req: Request, body: any) {
     const code = await registerCode();
     if (code && !safeEqual(String(body.code ?? '').trim(), code)) throw new Fail('注册码不正确');
     const hits = await findRoster(body.name);
-    if (!hits.length) throw new Fail('名单中没有这个姓名，请联系管理员添加');
+    if (!hits.length) throw new Fail('名单中没有这个姓名，请联系管理员添加', 400, { can_apply: true });
     if (hits.length > 1) throw new Fail('这个姓名匹配到多条名单记录，请联系管理员');
     if (hits[0].user_id) throw new Fail('这个姓名已经注册过账号；忘记密码请联系管理员重置');
-    if (hits[0].locked || hits[0].agency_id) throw new Fail('这个姓名不能自助注册，请联系管理员开通账号');
-    await createUser(username, body.password, hits[0].name, hits[0].id, false);
+    if (needsApproval(hits[0])) throw new Fail('这个姓名不能自助注册，请联系管理员开通账号', 400, { can_apply: true });
+    await createUser(username, { password: body.password }, hits[0].name, hits[0].id, false);
     return { ok: true, username };
   }
 
@@ -270,55 +341,39 @@ async function handle(req: Request, body: any) {
     checkUsername(username);
     checkPassword(body.password);
 
-    const role = agencyId ? 'agency' : String(body.role ?? 'student');
-    if (!agencyId && role === 'agency') throw new Fail('请选择归属的合作机构');
-    if (agencyId) {
-      if (!UUID_RE.test(agencyId)) throw new Fail('合作机构不存在');
-      const rows = await call(`/rest/v1/agencies?select=id,is_active&id=eq.${agencyId}`);
-      if (!rows?.[0]?.is_active) throw new Fail('合作机构不存在或已停用');
-    }
-    const validRoles = await call(`/rest/v1/roles?select=key&key=eq.${encodeURIComponent(role)}`);
-    if (!Array.isArray(validRoles) || !validRoles.length) throw new Fail('角色不存在');
-    const aliases: string[] = Array.isArray(body.aliases) ? body.aliases.map((a: unknown) => String(a).trim()).filter(Boolean) : [];
-
-    let hits: Roster[];
-    if (isManager && body.roster_id && UUID_RE.test(String(body.roster_id))) {
-      hits = await call(`/rest/v1/roster?select=${ROSTER_COLS}&id=eq.${body.roster_id}`);
-      if (!hits.length) throw new Fail('这条名单记录已经不存在，请刷新');
-    } else hits = await findRoster(name);
-    if (hits.length > 1) throw new Fail('这个姓名匹配到多条名单记录，请先在名单里处理');
-    const prev = hits[0];
-    if (prev?.user_id) throw new Fail('这个姓名已经有账号了');
-    // 负责人不能借建号改动名单里已有的人（比如把还没注册的同学变成机构账号）
-    if (prev && !isManager && prev.agency_id !== agencyId) throw new Fail('这个姓名已经在名单里，请换一个或联系管理员');
-
-    // 名单里已有这个人：更新身份、并入新填的别名、解除锁定；没有则新增。建号失败时恢复原状
-    let entry: Roster;
-    let undo: () => Promise<unknown>;
-    if (prev) {
-      const had = new Set((prev.aliases ?? []).map(norm));
-      const merged = [...(prev.aliases ?? []), ...aliases.filter((a) => !had.has(norm(a)) && norm(a) !== norm(prev.name))];
-      const patch = (row: Record<string, unknown>) =>
-        call(`/rest/v1/roster?id=eq.${prev.id}`, { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify(row) });
-      await patch({ role, agency_id: agencyId, aliases: merged, locked: false });
-      entry = prev;
-      undo = () => patch({ role: prev.role, agency_id: prev.agency_id, aliases: prev.aliases ?? [], locked: prev.locked });
-    } else {
-      const rows = await call('/rest/v1/roster', {
-        method: 'POST',
-        headers: { Prefer: 'return=representation' },
-        body: JSON.stringify({ name, aliases, role, agency_id: agencyId }),
-      });
-      entry = rows[0];
-      undo = () => call(`/rest/v1/roster?id=eq.${entry.id}`, { method: 'DELETE' });
-    }
-    try {
-      await createUser(username, body.password, entry.name, entry.id, true);
-    } catch (e) {
-      await undo().catch(() => {});
-      throw e;
-    }
+    await openAccount({ name, username, agencyId, isManager, body, secret: { password: body.password } });
     return { ok: true, username };
+  }
+
+  if (action === 'signup') {
+    await limit(`signup:ip:${ip}`, 20, 3600);
+    await limit('signup:all', 60, 86400);
+    const username = norm(body.username);
+    checkUsername(username);
+    checkPassword(body.password);
+    const code = await registerCode();
+    if (code && !safeEqual(String(body.code ?? '').trim(), code)) throw new Fail('注册码不正确');
+    const hits = await findRoster(body.name);
+    if (hits.length > 1) throw new Fail('这个姓名匹配到多条名单记录，请联系管理员');
+    if (hits[0]?.user_id) throw new Fail('这个姓名已经注册过账号；忘记密码请联系管理员重置');
+    if (hits[0] && !needsApproval(hits[0])) throw new Fail('这个姓名已经在名单里，直接注册就行');
+    await rpc('submit_signup', { p_name: String(body.name ?? ''), p_username: username, p_password: body.password, p_reason: String(body.reason ?? '') }).catch(oldDb);
+    return { ok: true, username };
+  }
+
+  if (action === 'approve_signup') {
+    await requireManager(req);
+    const id = String(body.id ?? '');
+    if (!UUID_RE.test(id)) throw new Fail('无效的申请');
+    const hash: string | null = await rpc('signup_secret', { p_id: id }).catch(oldDb);
+    const rows = await call(`/rest/v1/signup_requests?select=name,username&id=eq.${id}&status=eq.pending`);
+    if (!hash || !rows?.length) throw new Fail('这条申请已经处理过了，请刷新', 409);
+    const name = String(body.name ?? '').trim() || rows[0].name;
+    const agencyId = body.agency_id ? String(body.agency_id) : null;
+    await openAccount({ name, username: rows[0].username, agencyId, isManager: true, body: { role: body.role }, secret: { password_hash: hash }, signupId: id });
+    // 建号时数据库已经把申请标为通过，这里只补记是谁处理的，失败不影响结果
+    await rpc('decide_signup', { p_id: id, p_ok: true }, { Authorization: req.headers.get('Authorization') ?? '' }).catch(() => {});
+    return { ok: true, username: rows[0].username };
   }
 
   throw new Fail('未知操作');
@@ -338,6 +393,6 @@ Deno.serve(async (req) => {
     return json(await handle(req, body));
   } catch (e) {
     const status = e instanceof Fail ? e.status : 500;
-    return json({ error: (e as Error).message || '服务器错误' }, status);
+    return json({ ...(e instanceof Fail ? e.extra : {}), error: (e as Error).message || '服务器错误' }, status);
   }
 });

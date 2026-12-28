@@ -1,13 +1,13 @@
 // 引用后面的 ?v= 是版本号：改过 js / css / config 后，把全站的版本号统一加一。
 // 浏览器据此不会混用新旧文件；已经打开的旧页面也据此提示刷新（见 checkVersion）
-import { api } from './api.js?v=7';
-import { createLogic } from './logic.js?v=7';
+import { api } from './api.js?v=8';
+import { createLogic } from './logic.js?v=8';
 import {
   esc, fmtDate, fmtShort, today, relTime, fmtSize, avatar, avatarColor, icon,
   toast, openModal, confirmDialog, busy,
-} from './ui.js?v=7';
-import { buildPreview, previewKind, opensInTab, safeBlob, typeLabel, invalidatePreview, clearPreviewCache } from './preview.js?v=7';
-import { mountNetCanvases } from './bg-net.js?v=7';
+} from './ui.js?v=8';
+import { buildPreview, previewKind, opensInTab, safeBlob, typeLabel, invalidatePreview, clearPreviewCache } from './preview.js?v=8';
+import { mountNetCanvases } from './bg-net.js?v=8';
 
 const cfg = window.APP_CONFIG;
 // 阶段的含义看 flag（见 config.js），名称随便改都不影响提醒、统计和筛选。
@@ -48,7 +48,7 @@ const lsNum = (k, d, min, max) => {
 };
 
 const S = {
-  me: null, who: null, roles: [], profiles: [], agencies: [], topics: [], topicMembers: [], requests: [], roster: [], settings: [],
+  me: null, who: null, roles: [], profiles: [], agencies: [], topics: [], topicMembers: [], requests: [], signups: [], roster: [], settings: [],
   patents: [], trash: [], events: [], files: [], marks: [], loaded: false,
 };
 const IDX = {
@@ -495,7 +495,7 @@ function renderLogin() {
           ${info?.error ? `<div class="form-alert">注册服务暂不可用：${esc(info.error)}</div>` : ''}
           ${info?.code_required ? '<label class="field"><span>注册码</span><input name="code" required placeholder="向管理员获取" data-check-code></label>' : ''}
           <label class="field"><span>姓名</span><input name="name" required placeholder="人员名单中的姓名或别名" data-check-name>
-            <em class="hint" data-name-hint>只有名单里的人可以注册；不在名单请联系管理员</em></label>
+            <em class="hint" data-name-hint>名单里的人可以直接注册</em></label>
           <label class="field"><span>用户名（用于登录）</span><input name="username" required placeholder="小写字母 / 数字 / 拼音，如 zhangsan" autocomplete="username"></label>
           <div class="form-row">
             <label class="field"><span>密码</span><input name="password" type="password" minlength="6" required autocomplete="new-password"></label>
@@ -508,7 +508,7 @@ function renderLogin() {
           <label class="field"><span>密码</span><input name="password" type="password" autocomplete="current-password" required></label>
           <button class="btn primary block" type="submit">登录</button>
         </form>`}
-        ${demo ? `<div class="demo-hint">演示模式 · 账号 <code>zhangsan</code>（管理员）/ <code>lisi</code>（学生）/ <code>wangwu</code>（主题负责人）/ <code>chen</code>（老师，也是管理员）/ <code>zhou</code>、<code>wu</code>（两家代理机构），密码 <code>123456</code>；名单中「赵六」尚未注册，可用来试注册</div>` : ''}
+        ${demo ? `<div class="demo-hint">演示模式 · 账号 <code>zhangsan</code>（管理员）/ <code>lisi</code>（学生）/ <code>wangwu</code>（主题负责人）/ <code>chen</code>（老师，也是管理员）/ <code>zhou</code>、<code>wu</code>（两家代理机构），密码 <code>123456</code>；名单中「赵六」尚未注册，可用来试注册；填名单外的姓名可以试提交申请</div>` : ''}
       </div>
     </div>`;
   mountNetCanvases(root);
@@ -703,9 +703,12 @@ const defaultAgency = (x) => activeAgencies().find((a) => a.id === x?.default_ag
 const myOpen = (kind, tid) => S.requests.find((r) => r.user_id === S.me.id && r.status === 'pending' && r.kind === kind && (kind === 'create' || r.topic_id === tid));
 const reqTodo = () => S.requests.filter((r) => r.status === 'pending' && r.user_id !== S.me.id && (can('manage') || (r.kind === 'join' && isLead(r.topic_id))));
 const reqMine = () => S.requests.filter((r) => r.user_id === S.me.id);
-const reqAlerts = () => (membersOn() ? [...reqTodo(), ...reqMine().filter((r) => r.status !== 'pending')] : []);
+const signupTodo = () => (can('manage') ? S.signups || [] : []);   // 不在名单里的人提交的注册申请
+const reqAlerts = () => [...signupTodo(), ...(membersOn() ? [...reqTodo(), ...reqMine().filter((r) => r.status !== 'pending')] : [])];
 const reqTitle = (r) => (r.kind === 'join' ? `加入「${esc(IDX.topics.get(r.topic_id)?.name || '已删除的主题')}」` : `新建主题「${esc(r.name)}」`);
 function reqRow(r) {
+  if (r.username) return `<div class="rq-row"><div class="rq-main"><b>${esc(r.name)}</b> 申请注册账号<span class="muted small">用户名 ${esc(r.username)} · ${r.reason ? `${esc(r.reason)} · ` : ''}${relTime(r.created_at)}</span></div>
+    <button class="btn sm primary" data-action="decide-signup" data-id="${r.id}">处理</button></div>`;
   if (r.user_id !== S.me.id) return `<div class="rq-row"><div class="rq-main">${who(profile(r.user_id))} 申请${reqTitle(r)}<span class="muted small">${r.reason ? `理由：${esc(r.reason)} · ` : ''}${relTime(r.created_at)}</span></div>
     <button class="btn sm primary" data-action="decide-request" data-id="${r.id}">处理</button></div>`;
   const done = { approved: r.kind === 'create' ? '已通过，你是这个主题的负责人' : '已通过', rejected: '没有通过' }[r.status];
@@ -714,10 +717,11 @@ function reqRow(r) {
     <button class="btn sm ghost" data-action="close-request" data-id="${r.id}">${done ? '知道了' : '撤回'}</button></div>`;
 }
 function requestsHtml() {
-  if (!membersOn()) return '';
-  const rows = [...reqTodo(), ...reqMine()];
+  const rows = [...signupTodo(), ...(membersOn() ? [...reqTodo(), ...reqMine()] : [])];
   return rows.length ? `<section class="card rq-card"><h2 class="sec-title in-card">申请 <span class="count ${reqAlerts().length ? 'hot' : ''}">${rows.length}</span></h2>${rows.map(reqRow).join('')}</section>` : '';
 }
+// 「账号」「人员名单」页顶部：只放注册申请
+const signupsHtml = () => (signupTodo().length ? `<section class="card rq-card"><h2 class="sec-title in-card">注册申请 <span class="count hot">${signupTodo().length}</span></h2>${signupTodo().map(reqRow).join('')}</section>` : '');
 const joinBtn = (x) => (myOpen('join', x.id) ? '<span class="muted small">已申请，等待处理</span>' : `<button class="btn sm" data-action="join-topic" data-id="${x.id}">申请加入</button>`);
 
 // 没加入的主题：只有名称和说明
@@ -1535,7 +1539,7 @@ function oldTeacherHtml() {
 function adminAccounts() {
   const rank = (p) => (p.is_active ? 0 : 2) + (p.agency_id ? 1 : 0);
   const list = S.profiles.slice().sort((a, b) => rank(a) - rank(b));
-  return `${oldTeacherHtml()}
+  return `${signupsHtml()}${oldTeacherHtml()}
     <div class="toolbar"><p class="muted small">「身份」决定能看什么、能做什么。选了合作机构的账号只能看到交给那家机构的条目。取消「首页显示」只是不显示成员卡片，条目仍在「全部条目」里。</p>
       <button class="btn primary" data-action="create-account">${icon.plus}新建账号</button></div>
     <div class="card table-card"><table class="table admin-table">
@@ -1565,7 +1569,7 @@ function adminRoster() {
     if (r.locked) return '<span class="status lock">已锁定</span> <span class="muted small">不能自助注册</span>';
     return r.agency_id ? '<span class="status">待开通</span> <span class="muted small">只能由管理员开通</span>' : '<span class="status">未注册</span>';
   };
-  return `
+  return `${signupsHtml()}
     <div class="card roster-add">
       <form class="roster-form" data-form="roster-add">
         <input name="name" placeholder="姓名" required>
@@ -1697,7 +1701,7 @@ function adminSettings() {
     <form class="form" data-form="settings">
       <label class="field"><span>注册码</span>
         <input name="register_code" value="${esc(code)}" placeholder="留空 = 不需要注册码" autocomplete="off">
-        <em class="hint ${code ? '' : 'bad'}">${code ? '' : '还没有设置。'}网站是公开的，设置后，名单内的人注册时要先填对这个码才能核对姓名，防止外人试探名单或冒名注册。管理员直接开通账号不受影响。</em></label>
+        <em class="hint ${code ? '' : 'bad'}">${code ? '' : '还没有设置。'}网站是公开的，设置后，注册和提交注册申请都要先填对这个码，防止外人试探名单或冒名注册。管理员直接开通账号不受影响。</em></label>
       <div><button class="btn primary" type="submit">保存</button></div>
     </form>
     <hr>
@@ -2139,6 +2143,31 @@ function decideForm(r) {
   });
 }
 
+function decideSignupForm(q) {
+  const key = q.name.toLowerCase();
+  const old = S.roster.find((r) => [r.name, ...r.aliases].some((a) => a.toLowerCase() === key));   // 名单里锁定的、或还没开通的代理
+  openModal({
+    title: '处理注册申请',
+    body: `<form class="form">
+      <div class="form-row"><label class="field"><span>姓名（可以改正）</span><input name="name" required maxlength="40" value="${esc(q.name)}"></label>
+        <label class="field"><span>用户名</span><input value="${esc(q.username)}" disabled></label></div>
+      ${q.reason ? `<p class="rq-reason">${esc(q.reason)}</p>` : ''}
+      ${old ? `<p class="share-tip">名单里已有「${esc(old.name)}」${old.locked ? '（账号删除后锁定）' : ''}，通过后会用这条记录。</p>` : ''}
+      <label class="field"><span>身份</span>${identitySelect(old ? identityOf(old) : 'student')}</label>
+      <label class="field"><span>不通过的原因（可选，对方登录时能看到）</span><input name="reply" maxlength="300"></label>
+      <p class="muted small" style="margin:0">姓名是对方自己填的，请先确认是本人。通过后自动加入名单，对方用自己设的密码就能登录。</p>
+      <div class="modal-actions"><button type="button" class="btn ghost" data-no style="margin-right:auto">不通过</button><button type="button" class="btn ghost" data-close>取消</button><button class="btn primary" type="submit">通过</button></div></form>`,
+    onMount(m, close) {
+      const f = m.querySelector('form');
+      onSubmit(m, close, '处理中…', (fd) => run(() => api.approveSignup(q.id, { name: fd.get('name').trim(), ...parseIdentity(fd.get('identity')) }), `已通过，${fd.get('name').trim()} 现在可以登录了`));
+      m.querySelector('[data-no]').addEventListener('click', async (e) => {
+        busy(e.target, true, '处理中…');
+        if (await run(() => api.rejectSignup(q.id, f.reply.value.trim()), '已回绝')) close(); else busy(e.target, false);
+      });
+    },
+  });
+}
+
 // ---- 使用说明：按身份显示不同内容；第一次登录自动弹出一次 ----
 function guideForm() {
   const steps = (list) => `<ol class="guide">${list.map(([t1, d]) => `<li><b>${t1}</b><span>${d}</span></li>`).join('')}</ol>`;
@@ -2158,7 +2187,7 @@ function guideForm() {
     ['查看回复', '撰写人回复或提交新文件后，右上角铃铛会提醒你们。'],
     ['修改初始密码', '点右上角名字，选「修改密码」。'],
   ]) : can('manage') ? `${steps([
-    ['让成员能注册', '在「管理 → 人员名单」加上姓名，对方就能自己注册；也可以在「账号」里直接开。老师请直接设为「管理员」。'],
+    ['让成员能注册', '在「管理 → 人员名单」加上姓名，对方就能自己注册。不在名单里的人会提交注册申请，右上角铃铛提醒你处理。老师请直接设为「管理员」。'],
     ['建主题', '在总览点「新建主题」，选好成员和负责人；用「归类条目」把已有的条目归进去。成员只看得到自己所在主题的条目。'],
     ['处理申请', '成员申请加入或新建主题时，右上角铃铛会提醒，点「处理」即可。'],
     ['交给代理机构', '在主题卡片上点「分配机构」。机构不存在就当场新建，并给对接人开账号。没分配的条目，代理看不到。'],
@@ -2174,15 +2203,53 @@ function firstGuide() {
 }
 
 // ---- 登录、注册没成功时的弹窗 ----
-function loginHelp(err, reg) {
+const canSignup = () => UI.regInfo?.version >= 6;   // 账号服务还是旧版时，不出现「提交申请」
+const toTab = (tab) => root.querySelector(`[data-action=login-tab][data-tab=${tab}]`)?.click();
+function loginHelp(err, reg, data) {
   const msg = err?.message || String(err);
-  const known = reg ? /名单|姓名|注册码/.test(msg) : /用户名或密码|停用|删除/.test(msg);
-  const tips = !known ? '' : reg ? `<p>本系统仅限团队成员使用，姓名要先在名单里才能注册。请联系管理员把你加入名单，再回来注册。</p><p class="muted">代理机构的账号由课题组开通，不能自助注册。</p>`
-    : `<ul class="help-list"><li><b>还没有账号</b>：先注册。姓名要在名单里才能注册，不在的话请联系管理员添加。</li><li><b>忘记密码</b>：请管理员重置。</li><li><b>代理机构</b>：账号由课题组开通，请联系对接的同学或老师。</li></ul>`;
-  const m = openModal({ title: reg ? '没有注册成功' : '没有登录成功', body: `<div class="login-help"><div class="form-alert">${esc(msg)}</div>${tips}
-    <div class="modal-actions">${known && !reg ? '<button class="btn ghost" data-go-reg>去注册</button>' : ''}<button class="btn primary" data-close>知道了</button></div></div>` });
+  if (reg && err?.raw?.can_apply && canSignup()) { signupForm(data); return; }
+  const state = err?.raw?.signup;
+  const known = !state && (reg ? /名单|姓名|注册码/.test(msg) : /用户名或密码|停用|删除/.test(msg));
+  const tips = state ? `<p>${state === 'pending' ? '通过后用现在的用户名和密码就能登录，不用重新注册。' : '如果填错了，可以重新注册一次，再提交申请。'}</p>`
+    : !known ? '' : reg ? `<p>本系统仅限团队成员使用，姓名要先在名单里才能注册。请联系管理员把你加入名单，再回来注册。</p><p class="muted">代理机构的账号由课题组开通，不能自助注册。</p>`
+      : `<ul class="help-list"><li><b>还没有账号</b>：先注册。不在名单里的，注册时可以提交申请，管理员通过后就能登录。</li><li><b>忘记密码</b>：请管理员重置。</li><li><b>代理机构</b>：账号由课题组开通，请联系对接的同学或老师。</li></ul>`;
+  const m = openModal({ title: reg ? '没有注册成功' : state ? '还不能登录' : '没有登录成功', body: `<div class="login-help"><div class="form-alert">${esc(msg)}</div>${tips}
+    <div class="modal-actions">${(known && !reg) || state === 'rejected' ? '<button class="btn ghost" data-go-reg>去注册</button>' : ''}<button class="btn primary" data-close>知道了</button></div></div>` });
   m.el.querySelector('.btn.primary').focus();
-  m.el.querySelector('[data-go-reg]')?.addEventListener('click', () => { m.close(); root.querySelector('[data-action=login-tab][data-tab=register]')?.click(); });
+  m.el.querySelector('[data-go-reg]')?.addEventListener('click', () => { m.close(); toTab('register'); });
+}
+// 不在名单里：用刚才填的内容直接提交申请
+function signupForm(data) {
+  openModal({
+    title: '提交注册申请',
+    body: `<form class="form login-help">
+      <div class="form-alert">「${esc(data.name)}」不在可以直接注册的名单里。</div>
+      <p>提交申请后，管理员在系统里就能看到。通过后，用刚才填的用户名 <b>${esc(data.username)}</b> 和密码登录。</p>
+      <label class="field"><span>说明你是谁（可选，方便管理员确认）</span><textarea name="reason" rows="2" maxlength="300" placeholder="例如：2026 级硕士，导师是谁，参与哪个方向"></textarea></label>
+      <div class="form-alert" data-err hidden></div>
+      <div class="modal-actions"><button type="button" class="btn ghost" data-close>返回修改</button><button class="btn primary" type="submit">提交申请</button></div></form>`,
+    onMount(m, close) {
+      const f = m.querySelector('form');
+      const box = m.querySelector('[data-err]');
+      f.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = f.querySelector('[type=submit]');
+        if (btn.disabled) return;
+        busy(btn, true, '提交中…'); box.hidden = true;
+        try { await api.submitSignup({ ...data, reason: f.reason.value.trim() }); } catch (err) {
+          box.textContent = err.message; box.hidden = false; busy(btn, false); return;
+        }
+        close();
+        toTab('login');
+        const login = root.querySelector('[data-form=login] [name=login]');
+        if (login) login.value = data.username;
+        const ok = openModal({ title: '申请已提交', body: `<div class="login-help"><p>管理员通过后，用 <b>${esc(data.username)}</b> 和刚才设的密码就能登录。</p><p class="muted">想知道处理了没有，直接登录试一下，会告诉你结果。</p>
+          <div class="modal-actions"><button class="btn primary" data-close>知道了</button></div></div>` });
+        ok.el.querySelector('.btn.primary').focus();
+      });
+      f.reason.focus();
+    },
+  });
 }
 
 // 批量归类：默认只列未分类的，可以切到全部条目跨主题调整
@@ -2741,6 +2808,7 @@ const actions = {
   guide() { root.querySelectorAll('.user-menu .menu').forEach((m) => { m.hidden = true; }); guideForm(); },
   'join-topic'(el) { joinTopicForm(IDX.topics.get(el.dataset.id)); },
   'ask-topic'() { askTopicForm(); },
+  'decide-signup'(el) { decideSignupForm(S.signups.find((r) => r.id === el.dataset.id)); },
   'decide-request'(el) { decideForm(S.requests.find((r) => r.id === el.dataset.id)); },
   async 'close-request'(el) {
     const r = S.requests.find((x) => x.id === el.dataset.id);
@@ -2940,7 +3008,7 @@ const actions = {
     busy(el, true, '检测中…');
     try {
       const d = await api.registrationInfo();
-      if (!(d.version >= 4)) toast('账号服务还是旧版，请在 Supabase → Edge Functions → account 里替换为最新代码并重新部署', 'error');
+      if (!(d.version >= 6)) toast('账号服务还是旧版，请在 Supabase → Edge Functions → account 里替换为最新代码并重新部署', 'error');
       else toast(`账号服务正常${d.code_required ? '（已启用注册码）' : ''}`, 'ok');
     } catch (e) { handleErr(e); }
     busy(el, false);
@@ -3038,8 +3106,8 @@ root.addEventListener('focusout', async (e) => {
   try {
     const d = await api.checkName(name, form.elements.code?.value || '');
     hint.textContent = { ok: `✓ 名单匹配：${d.name}`, taken: `「${d.name}」已经注册过账号，忘记密码请联系管理员`,
-      not_found: '名单中没有这个姓名，请联系管理员添加', ambiguous: '匹配到多条名单记录，请联系管理员',
-      admin_only: '这个姓名不能自助注册，请联系管理员开通账号', need_code: '请先填写正确的注册码，再核对姓名' }[d.status];
+      not_found: canSignup() ? '名单中没有这个姓名，填好后点「注册」可以提交申请' : '名单中没有这个姓名，请联系管理员添加', ambiguous: '匹配到多条名单记录，请联系管理员',
+      admin_only: canSignup() ? '这个姓名不能直接注册，填好后点「注册」可以提交申请' : '这个姓名不能自助注册，请联系管理员开通账号', need_code: '请先填写正确的注册码，再核对姓名' }[d.status];
     hint.className = 'hint ' + (d.status === 'ok' ? 'good' : 'bad');
   } catch (err) {
     hint.textContent = err.message; hint.className = 'hint bad';
@@ -3051,11 +3119,11 @@ root.addEventListener('keydown', (e) => {
 });
 
 // 没进得去：弹窗说明原因和怎么办；已经登录成功、只是后面读数据出错的，按普通错误处理
-function loginFailed(err, reg) {
+function loginFailed(err, reg, data) {
   if (api.getSession()) { handleErr(err); return; }
   console.error(err);
   checkVersion(true);
-  loginHelp(err, reg);
+  loginHelp(err, reg, data);
 }
 
 async function enter(login) {
@@ -3087,11 +3155,11 @@ root.addEventListener('submit', async (e) => {
   if (kind === 'register') {
     if (fd.get('password') !== fd.get('password2')) return toast('两次输入的密码不一致', 'error');
     busy(btn, true, '注册中…');
+    const data = { name: fd.get('name').trim(), username: fd.get('username').trim().toLowerCase(), password: fd.get('password'), code: fd.get('code') || '' };
     try {
-      await enter(() => api.register({ name: fd.get('name').trim(), username: fd.get('username').trim().toLowerCase(),
-        password: fd.get('password'), code: fd.get('code') || '' }));
+      await enter(() => api.register(data));
       toast('注册成功，欢迎！', 'ok');
-    } catch (err) { busy(btn, false); loginFailed(err, true); }
+    } catch (err) { busy(btn, false); loginFailed(err, true, data); }
   }
 
   if (kind === 'add-event') await submitRecord(f, fd, btn);

@@ -1,5 +1,5 @@
 -- =====================================================================
---  专利进度看板 · Supabase 数据库初始化 / 升级脚本（v6：主题负责人与申请 + 按主题限定可见范围 + 多代理机构隔离）
+--  专利进度看板 · Supabase 数据库初始化 / 升级脚本（v7：注册申请 + 主题负责人与申请 + 按主题限定可见范围 + 多代理机构隔离）
 --  用法：Supabase 控制台 → SQL Editor → New query → 粘贴全部 → Run
 --  可重复执行：新项目直接建表；旧版本会自动迁移，不会清空数据
 --
@@ -12,6 +12,7 @@
 --                其他人只看得到自己的条目，以及自己所在主题里的条目（只读，可下载文件）
 --    主题负责人（某个主题的成员里标了 is_lead 的人）：只管自己负责的主题——改名称说明、增减成员、分配机构，
 --                也能新建合作机构并给它开账号；看不到其他主题，不能改别人的条目，不能管课题组账号
+--    不在名单里的人：在注册页提交申请（signup_requests），管理员通过后自动进名单、建好账号
 --    新建主题、加入主题：成员提申请（topic_requests），管理员通过；加入某个主题的申请，它的负责人也能处理
 --    主题和主题成员由管理员定；撰写人只能把自己的条目归到已加入的主题，防止自己挂一篇进去就看到整个主题
 --    账号停用、机构停用、会话被踢出  旧令牌立即什么都读不到
@@ -32,7 +33,7 @@ begin
   for r in
     select schemaname, tablename, policyname from pg_policies
     where (schemaname = 'public' and tablename in
-            ('roles','agencies','topics','topic_members','topic_requests','profiles','roster','app_settings','patents','events','files','notice_marks'))
+            ('roles','agencies','topics','topic_members','topic_requests','signup_requests','profiles','roster','app_settings','patents','events','files','notice_marks'))
        or (schemaname = 'storage' and tablename = 'objects'
             and (coalesce(qual, '') || coalesce(with_check, '')) like '%patent-files%')
   loop
@@ -254,6 +255,22 @@ create table if not exists public.topic_requests (
 create unique index if not exists topic_requests_join_uniq on public.topic_requests (user_id, topic_id) where kind = 'join' and status = 'pending';
 create index if not exists topic_requests_status_idx on public.topic_requests(status);
 create index if not exists topic_members_user_idx on public.topic_members(user_id);
+
+-- 注册申请：不在名单里的人自己提交，管理员通过后才建账号。只有管理员看得到；密码的加密值单独放在 private.signup_secrets
+create table if not exists public.signup_requests (
+  id          uuid primary key default gen_random_uuid(),
+  name        text not null,
+  username    text not null,
+  reason      text not null default '',
+  status      text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
+  reply       text not null default '',
+  decided_by  uuid references public.profiles(id) on delete set null,
+  decided_at  timestamptz,
+  created_at  timestamptz not null default now()
+);
+create unique index if not exists signup_requests_name_uniq on public.signup_requests (lower(name)) where status = 'pending';
+create unique index if not exists signup_requests_username_uniq on public.signup_requests (username) where status = 'pending';
+
 insert into public.topic_members (topic_id, user_id, by_item)
 select distinct p.topic_id, p.owner_id, true from public.patents p
 where p.topic_id is not null and p.deleted_at is null
@@ -1068,6 +1085,12 @@ begin
             coalesce((select x.on_board from public.roles x where x.key = r.role), true) and r.agency_id is null)
     on conflict (id) do nothing;
     update public.roster set user_id = new.id where id = r.id;
+    -- 账号有了，对应的注册申请就算处理完（不管是通过申请、自己注册还是管理员直接建的），密码的加密值随之删除
+    with q as (
+      update public.signup_requests set status = 'approved', decided_at = now()
+      where status = 'pending' and (id::text = new.raw_user_meta_data ->> 'signup_id' or lower(name) = lower(r.name))
+      returning id)
+    delete from private.signup_secrets x using q where x.request_id = q.id;
   else
     insert into public.profiles (id, name, username, role, is_active)
     values (new.id, v_name, split_part(new.email, '@', 1),
@@ -1097,7 +1120,7 @@ on conflict (id) do nothing;
 -- =====================================================================
 --  行级权限（RLS）
 -- =====================================================================
-revoke all on public.roles, public.agencies, public.topics, public.topic_members, public.topic_requests, public.profiles, public.roster, public.app_settings,
+revoke all on public.roles, public.agencies, public.topics, public.topic_members, public.topic_requests, public.signup_requests, public.profiles, public.roster, public.app_settings,
               public.patents, public.events, public.files, public.notice_marks from anon, authenticated;
 -- 新版 Supabase 对新建的表不再默认授权，登录用户和账号服务（service_role）都要显式授予
 grant select, insert, update, delete on public.roles, public.agencies, public.topics, public.topic_members, public.topic_requests, public.profiles, public.roster, public.app_settings,
@@ -1109,6 +1132,9 @@ alter table public.agencies     enable row level security;
 alter table public.topics       enable row level security;
 alter table public.topic_members enable row level security;
 alter table public.topic_requests enable row level security;
+alter table public.signup_requests enable row level security;
+grant select on public.signup_requests to authenticated;
+grant all on public.signup_requests to service_role;
 alter table public.profiles     enable row level security;
 alter table public.roster       enable row level security;
 alter table public.app_settings enable row level security;
@@ -1148,6 +1174,8 @@ create policy topics_lead_update on public.topics for update to authenticated
   using (id in (select private.my_leads())) with check (id in (select private.my_leads()));
 
 -- 申请：本人、管理员看得到；加入主题的申请，该主题的负责人也看得到。提交和处理都走下面的函数，不开放直接写
+-- 注册申请：只有管理员能看；提交走账号服务，处理走 decide_signup() 和账号服务
+create policy signup_requests_select on public.signup_requests for select to authenticated using ((select private.perm('manage')));
 create policy topic_requests_select on public.topic_requests for select to authenticated using (
   (user_id = (select auth.uid()) and (select private.is_internal())) or (select private.perm('manage'))
   or (kind = 'join' and topic_id in (select private.my_leads())));
@@ -1303,7 +1331,7 @@ returns jsonb
 language sql stable security definer set search_path = ''
 as $$
   select jsonb_build_object(
-    'version', 6, 'exists', p.id is not null, 'session', private.session_alive(),
+    'version', 7, 'exists', p.id is not null, 'session', private.session_alive(),
     'is_active', coalesce(p.is_active and coalesce(a.is_active, true), false),
     'can_manage', private.perm('manage'),
     'agency_id', p.agency_id, 'agency_name', a.name)
@@ -1735,6 +1763,92 @@ begin
 end;
 $$;
 
+-- ---------- 注册申请 ----------
+-- 密码只存加密后的值（bcrypt，和 Supabase 自己存密码的方式一样），放在接口访问不到的 private 里，处理完就删
+create schema if not exists extensions;
+create extension if not exists pgcrypto with schema extensions;
+create table if not exists private.signup_secrets (
+  request_id uuid primary key references public.signup_requests(id) on delete cascade,
+  pw_hash    text not null
+);
+alter table private.signup_secrets enable row level security;
+revoke all on private.signup_secrets from public, anon, authenticated;
+
+-- 以下三个只给账号服务用
+create or replace function public.submit_signup(p_name text, p_username text, p_password text, p_reason text default '')
+returns uuid
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_name text := btrim(coalesce(p_name, ''));
+  v_user text := lower(btrim(coalesce(p_username, '')));
+  v_id   uuid;
+begin
+  if v_name = '' or char_length(v_name) > 40 or v_name ~ '[[:cntrl:]]' then raise exception '姓名不合法'; end if;
+  if octet_length(coalesce(p_password, '')) not between 6 and 72 then raise exception '密码要 6～72 位'; end if;
+  perform pg_advisory_xact_lock(hashtext('signup'));
+  delete from public.signup_requests where status <> 'pending' and decided_at < now() - interval '30 days';
+  if exists (select 1 from public.signup_requests q where q.status = 'pending' and lower(q.name) = lower(v_name)) then
+    raise exception '这个姓名已经提交过申请，请等管理员处理';
+  end if;
+  if exists (select 1 from public.profiles p where p.username = v_user)
+     or exists (select 1 from public.signup_requests q where q.status = 'pending' and q.username = v_user) then
+    raise exception '该用户名已被占用，请换一个';
+  end if;
+  if (select count(*) from public.signup_requests q where q.status = 'pending') >= 50 then
+    raise exception '等待处理的申请太多，请直接联系管理员';
+  end if;
+  delete from public.signup_requests q where q.status = 'rejected' and (lower(q.name) = lower(v_name) or q.username = v_user);
+  insert into public.signup_requests (name, username, reason)
+  values (v_name, v_user, left(btrim(coalesce(p_reason, '')), 300)) returning id into v_id;
+  insert into private.signup_secrets (request_id, pw_hash) values (v_id, extensions.crypt(p_password, extensions.gen_salt('bf', 10)));
+  return v_id;
+end;
+$$;
+
+-- 登录没成功时查一下是不是还在申请中；密码对得上才回答，外人问不出谁申请过
+create or replace function public.signup_status(p_login text, p_password text)
+returns jsonb
+language sql stable security definer set search_path = ''
+as $$
+  select jsonb_build_object('status', q.status, 'reply', q.reply)
+  from (select * from public.signup_requests x
+        where x.status <> 'approved' and lower(btrim(p_login)) in (x.username, lower(x.name))
+        order by x.created_at desc limit 3) q
+  join private.signup_secrets k on k.request_id = q.id
+  where k.pw_hash = extensions.crypt(p_password, k.pw_hash)
+  order by q.created_at desc limit 1;
+$$;
+
+create or replace function public.signup_secret(p_id uuid)
+returns text
+language sql stable security definer set search_path = ''
+as $$
+  select k.pw_hash from private.signup_secrets k join public.signup_requests q on q.id = k.request_id
+  where q.id = p_id and q.status = 'pending';
+$$;
+
+-- 管理员处理。不通过：直接调用；通过：由账号服务先建好账号，再来补记是谁通过的
+create or replace function public.decide_signup(p_id uuid, p_ok boolean, p_reply text default '')
+returns void
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  q public.signup_requests%rowtype;
+begin
+  if not private.perm('manage') then raise exception '只有管理员可以处理注册申请'; end if;
+  select * into q from public.signup_requests where id = p_id for update;
+  if p_ok then
+    if q.status is distinct from 'approved' then raise exception '账号还没有建好，请重试'; end if;
+    update public.signup_requests set decided_by = auth.uid() where id = p_id and decided_by is null;
+    return;
+  end if;
+  if q.status is distinct from 'pending' then raise exception '这条申请已经处理过了，请刷新'; end if;
+  update public.signup_requests set status = 'rejected', reply = left(btrim(coalesce(p_reply, '')), 300),
+    decided_by = auth.uid(), decided_at = now() where id = p_id;
+end;
+$$;
+
 -- ---------- 函数授权 ----------
 revoke execute on all functions in schema private from public, anon;
 grant  execute on all functions in schema private to authenticated, service_role;
@@ -1746,7 +1860,8 @@ revoke execute on function
   public.request_topic(text, uuid, text, text, text), public.decide_request(uuid, boolean, text, text, text, text), public.close_request(uuid),
   public.can_open_account(uuid, uuid), public.set_account_agency(uuid, uuid, text),
   public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage(),
-  public.revoke_user_sessions(uuid), public.resolve_login(text, boolean), public.hit_rate_limit(text, integer, integer)
+  public.revoke_user_sessions(uuid), public.resolve_login(text, boolean), public.hit_rate_limit(text, integer, integer),
+  public.submit_signup(text, text, text, text), public.signup_status(text, text), public.signup_secret(uuid), public.decide_signup(uuid, boolean, text)
 from public, anon, authenticated;
 grant execute on function
   public.whoami(), public.partner_patents(), public.partner_people(), public.mark_seen(uuid[], text),
@@ -1754,10 +1869,12 @@ grant execute on function
   public.assign_agency(uuid[], uuid, boolean, uuid[], boolean, boolean), public.assign_topic(uuid[], uuid), public.set_topic_members(uuid, uuid[], uuid[]),
   public.request_topic(text, uuid, text, text, text), public.decide_request(uuid, boolean, text, text, text, text), public.close_request(uuid),
   public.can_open_account(uuid, uuid), public.set_account_agency(uuid, uuid, text),
-  public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage()
+  public.set_account_active(uuid, boolean), public.remove_account(uuid, uuid), public.storage_usage(),
+  public.decide_signup(uuid, boolean, text)
 to authenticated;
 grant execute on function
-  public.revoke_user_sessions(uuid), public.resolve_login(text, boolean), public.hit_rate_limit(text, integer, integer)
+  public.revoke_user_sessions(uuid), public.resolve_login(text, boolean), public.hit_rate_limit(text, integer, integer),
+  public.submit_signup(text, text, text, text), public.signup_status(text, text), public.signup_secret(uuid)
 to service_role;
 
 -- 清掉以前留下的、没有条目的管理员成员记录（重复执行没有影响）

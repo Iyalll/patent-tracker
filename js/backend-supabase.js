@@ -238,7 +238,7 @@ export function createSupabaseBackend(cfg) {
     if (!r.ok) {
       if (r.status === 404 && !(d && d.error)) throw new Error('账号服务尚未部署（Supabase Edge Function「account」），请联系管理员');
       if (r.status === 401 && !(d && d.error)) throw new Error('账号服务开启了 JWT 校验，请管理员在函数设置里关闭 Verify JWT');
-      throw Object.assign(new Error((d && (d.error || d.msg || d.message)) || `账号服务出错（${r.status}）`), { status: r.status });
+      throw Object.assign(new Error((d && (d.error || d.msg || d.message)) || `账号服务出错（${r.status}）`), { status: r.status, raw: d });
     }
     return d;
   }
@@ -277,7 +277,7 @@ export function createSupabaseBackend(cfg) {
       } catch (e) {
         // 输入的可能是英文 / 拼音别名（如 dr.chen），再按别名试一次
         if (login.includes('@') || e.raw?.error_code === 'over_request_rate_limit' || e.status !== 400) throw e;
-        try { await aliasLogin(login, password, true); } catch (e2) { throw e2.status === 429 ? e2 : e; }
+        try { await aliasLogin(login, password, true); } catch (e2) { throw e2.status === 429 || e2.raw?.signup ? e2 : e; }
       }
     },
 
@@ -294,6 +294,11 @@ export function createSupabaseBackend(cfg) {
       const d = await fn('register', { name, username, password, code });
       await passwordLogin(d.username, password);
     },
+
+    // 不在名单里：提交注册申请；管理员通过后账号自动建好
+    submitSignup(data) { return fn('signup', data); },
+    approveSignup(id, { name, role, agency_id = null }) { return fn('approve_signup', { id, name, role, agency_id }, true); },
+    async rejectSignup(id, reply = '') { await rpc('decide_signup', { p_id: id, p_ok: false, p_reply: reply }); },
 
     adminCreateAccount(data) { return fn('create', data, true); },
     adminResetPassword(userId, password) { return fn('reset', { user_id: userId, password }, true); },
@@ -316,7 +321,7 @@ export function createSupabaseBackend(cfg) {
       if (reject) { save(null); throw new AuthError(reject); }
 
       const partner = !!who.agency_id;   // 代理机构：只有必要字段，条目和人名走专用接口
-      const [roles, profiles, people, agencies, topics, topicMembers, requests, patents, events, files, roster, settings, marks] = await Promise.all([
+      const [roles, profiles, people, agencies, topics, topicMembers, requests, patents, events, files, roster, settings, marks, signups] = await Promise.all([
         rest('roles?select=*&order=sort_order.asc,created_at.asc'),
         restAll('profiles?select=*&order=created_at.asc,id.asc'),
         partner ? rpc('partner_people') : [],
@@ -330,9 +335,10 @@ export function createSupabaseBackend(cfg) {
         who.can_manage ? restAll('roster?select=*&order=created_at.asc,id.asc') : [],
         who.can_manage ? rest('app_settings?select=*') : [],
         restAll('notice_marks?select=user_id,patent_id,lane,seen_at&order=user_id.asc,patent_id.asc,lane.asc', (m) => `${m.user_id}:${m.patent_id}:${m.lane}`),
+        who.can_manage && who.version >= 7 ? rest('signup_requests?select=id,name,username,reason,created_at&status=eq.pending&order=created_at.asc,id.asc') : [],
       ]);
       return {
-        who, roles, agencies, topics, topicMembers, requests, patents, roster, settings, marks,
+        who, roles, agencies, topics, topicMembers, requests, patents, roster, settings, marks, signups,
         profiles: [...profiles, ...people].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)),
         events: events.sort(byTimeDesc),
         files: files.reverse(),
